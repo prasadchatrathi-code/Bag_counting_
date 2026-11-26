@@ -1,0 +1,9 @@
+mise run count -- "/home/prasad-ganesh-bhakre/Downloads/Paramesu Bags Loading video.mp4" \
+  --out out/bags_yolo_50535 \
+  --weights "exports/yolo11n/bag_counting_v11_v1.onnx" \
+  --backend onnx \
+  --conf 0.70 \
+  --start 00hr50m35 \
+  --end 0hr51m35 \
+  --device cpu \
+  --video
