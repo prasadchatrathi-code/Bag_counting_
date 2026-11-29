@@ -6,12 +6,15 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import logging
 import signal
 from datetime import datetime
 from pathlib import Path
 
-from .config import Config
+from scripts.utils.select_counting_zones import select_video_zones
+
+from .config import Config, Zones
 from .pipeline import Pipeline, parse_line, parse_time
 
 
@@ -33,9 +36,13 @@ def main() -> None:
                     help="keep a lost track id alive for this many frames (default 30)")
     ap.add_argument("--line", type=parse_line, default=None, metavar="X1,Y1,X2,Y2",
                     help="count line in normalised 0..1 coordinates, e.g. 0.28,0.68,0.78,0.68")
+    ap.add_argument("--select-coordinates", action="store_true",
+                    help="fit source frame 0 to the display and select truck/dock zones and count line")
     ap.add_argument("--device", default=None, help="inference device: cpu, cuda, cuda:0, mps")
     ap.add_argument("--resolution", type=int, default=None, help="YOLO11 input resolution (default 640)")
     ap.add_argument("--video", action="store_true", help="write annotated.mp4")
+    ap.add_argument("--images", action="store_true",
+                    help="treat source as an image directory; save annotated images and detections.csv")
     ap.add_argument("--max-frames", type=int, default=0,
                     help="stop after N frames (default 0 = process the full video)")
     ap.add_argument("--start", type=parse_time, default=0.0, metavar="TIME",
@@ -75,6 +82,12 @@ def main() -> None:
         duration_s = a.end - a.start
     else:
         duration_s = a.duration
+    if a.images and (a.start or duration_s or a.max_frames or a.fps is not None or a.video):
+        ap.error("--images cannot be combined with video time-window, frame-limit, fps, or --video options")
+    if a.select_coordinates and a.images:
+        ap.error("--select-coordinates requires a video source, not --images")
+    if a.select_coordinates and a.line is not None:
+        ap.error("do not combine --select-coordinates with --line")
     base_cfg = Config.load(a.config)
     if a.weights:
         base_cfg.detector.weights = a.weights
@@ -90,6 +103,14 @@ def main() -> None:
         base_cfg.detector.device = a.device
     if a.resolution is not None:
         base_cfg.detector.resolution = a.resolution
+    selected_zones = None
+    if a.select_coordinates:
+        selected_zones = select_video_zones(a.source)["zones"]
+        base_cfg.zones = Zones(
+            truck=[tuple(point) for point in selected_zones["truck"]],
+            dock=[tuple(point) for point in selected_zones["dock"]],
+            cross_line=selected_zones["cross_line"],
+        )
     ws = datetime.fromisoformat(a.wall_start) if a.wall_start else None
     existing_run_ids = []
     if a.conf_series and out_root.exists():
@@ -105,6 +126,11 @@ def main() -> None:
         run_id = first_run_id + series_idx - 1
         run_out = out_root / f"run_{run_id}" if a.conf_series else out_root
         print(f"Run {series_idx}/{len(thresholds)} (run_{run_id}): confidence={cfg.detector.conf:g}, output={run_out}", flush=True)
+        if a.select_coordinates:
+            run_out.mkdir(parents=True, exist_ok=True)
+            (run_out / "selected_zones.json").write_text(
+                json.dumps({"zones": selected_zones}, indent=2) + "\n"
+            )
         if a.debug:
             run_out.mkdir(parents=True, exist_ok=True)
             logging.basicConfig(filename=run_out / "debug.log", filemode="w", level=logging.DEBUG,
@@ -121,6 +147,9 @@ def main() -> None:
         for sig in previous:
             signal.signal(sig, _request_stop)
         try:
+            if a.images:
+                p.run_images(a.source)
+                continue
             s = p.run(a.source, max_frames=a.max_frames, start_s=a.start, duration_s=duration_s)
         finally:
             for sig, handler in previous.items():

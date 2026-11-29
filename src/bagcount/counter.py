@@ -375,13 +375,8 @@ class TransitionCounter:
             if gap < 0 or gap > self.stitch_gap:
                 continue
             d = _dist(st.xy, xy)
+            # Heading agreement cannot justify a jump beyond the motion gate.
             radius = min(self.cfg.stitch_max_radius, self.cfg.stitch_radius + self.cfg.stitch_speed * max(gap, 0))
-            # Mid-carry loss: the bag may reappear far inside its destination
-            # zone after a second or two. Zone/heading agreement is a much
-            # stronger signal than distance, so widen the gate for that case.
-            if (st.heading is not None and not st.inferred_emitted
-                    and self.zc.classify(xy) is st.heading):
-                radius = max(radius, self.cfg.stitch_heading_radius)
             # A live fragment normally blocks adoption (it is still tracking the
             # bag). Exception: it was just counted and the newcomer is close —
             # that is an ID switch after the crossing, so inherit its root and

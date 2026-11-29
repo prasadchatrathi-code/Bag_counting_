@@ -399,6 +399,31 @@ def test_id_switch_right_after_count_does_not_double_count():
     assert c.loaded == 1
 
 
+def test_unrelated_dock_fragment_cannot_inherit_loaded_truck_bag():
+    """A different dock-side bag appearing far from a loaded truck-side
+    fragment must not inherit its global id and create a false unload."""
+    zones = Zones(
+        truck=[(0.403906, 0.130556), (0.585547, 0.115972),
+               (0.633594, 0.506944), (0.342578, 0.501389)],
+        dock=[(0.343359, 0.506944), (0.634375, 0.5),
+              (0.655859, 0.988194), (0.280469, 0.995833)],
+        cross_line=((0.311719, 0.514583), (0.655859, 0.5)),
+    )
+    c = TransitionCounter(
+        zones, CounterConfig(min_origin_frames=2, stitch_heading_radius=0.6)
+    )
+    load_events = walk(c, 18, [0.85, 0.80, 0.72, 0.65, 0.58, 0.49, 0.45], x=0.5)
+    assert [event.direction for event in load_events] == [Direction.LOADED]
+
+    for frame in range(7, 11):
+        c.update(frame, {})
+    unload_events = walk(c, 23, [0.622, 0.63], x=0.574, start=11)
+
+    assert unload_events == []
+    assert c.tracks[23].root != c.tracks[18].root
+    assert (c.loaded, c.unloaded) == (1, 0)
+
+
 def test_lost_in_transit_then_reidentified_two_seconds_later_counts():
     """At 30 fps a 2 s detection gap is 60 frames — far beyond the old 16-frame
     stitching window. The lost history must survive long enough for the new id

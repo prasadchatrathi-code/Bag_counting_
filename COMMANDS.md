@@ -159,6 +159,26 @@ Output folder options are either `--out DIR` or the pair `--project DIR
 | `--line X1,Y1,X2,Y2` | Explicit normalized count line coordinates (each 0–1). |
 | `--wall-start ISO-TIME` | Camera wall clock corresponding to source time zero. |
 
+### Select counting coordinates during `count`
+
+Add `--select-coordinates` to display the source's first frame before counting.
+The preview scales to fit the monitor while keeping its aspect ratio; clicks
+are mapped back to original-frame coordinates. Click the truck-zone polygon,
+dock-zone polygon, and count-line endpoints.
+Press Enter to finish each selection, `R` to reset, Backspace to undo the last
+point, or Esc to cancel. The selected normalized coordinates are used for that
+run and saved as `selected_zones.json` in its output folder.
+
+```bash
+mise run count -- path/to/video.mp4 --select-coordinates --out out/manual_zones \
+  --weights exports/yolo11n/bag_counting_v11_v1.onnx \
+  --backend onnx --conf 0.40 --device cpu --video
+```
+
+For confidence sweeps, the same selection is applied to every threshold and
+saved in each numbered run folder. You can later reuse the saved coordinates
+with `--config out/manual_zones/selected_zones.json`.
+
 The counter uses configured truck and dock zones. A `loaded` event is a
 dock-to-truck crossing; `unloaded` is truck-to-dock. The default line is
 derived from the zones. Only observed movement across the finite line segment
@@ -170,6 +190,21 @@ include `events.csv`, `summary.json`, `frame_times.csv`, event thumbnails in
 `events.csv` contains the current `track_id` and a stable `global_id`. When the
 tracker changes IDs for the same bag, fragments share the same global identity;
 that identity's flow state prevents duplicate same-direction events.
+
+To detect bags independently in each image in a directory (without temporal
+tracking or load/unload counts), pass the directory as the source with
+`--images`. Annotated copies, a box-coordinate CSV, and a summary are written
+under the selected output directory:
+
+```bash
+mise run count -- path/to/images --images --out out/image_run \
+  --weights exports/yolo11n/bag_counting_v11_v1.onnx \
+  --backend onnx --conf 0.70 --device cpu
+```
+
+The source directory is processed in filename order. This mode does not accept
+video time-window, frame-limit, FPS, or annotated-video options. Its artifacts
+are `annotated/`, `detections.csv`, and `summary.json`.
 
 ### Output paths
 

@@ -1,5 +1,34 @@
+# Datasets, training runs, and generated outputs
 /data_v2/
 /runs/
 /out/
 /models/
 /exports/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python and test caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Large model and dataset artifacts
+*.onnx
+*.pt
+*.pth
+*.weights
+*.zip
+
+# Large media and screenshot assets
+assets/*.mp4
+assets/screenshots-*/
+
+# OS files
+.DS_Store
+Thumbs.db

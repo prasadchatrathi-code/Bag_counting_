@@ -102,6 +102,12 @@ small predictive tracker:
 - Pending predictions are **not** returned to the counter. Only real
   detections become observations, so a bag cannot appear to cross the line
   because of a tracker guess.
+- Counter-level ID stitching is also spatially bounded:
+  `min(stitch_max_radius, stitch_radius + stitch_speed * gap_frames)`.
+  Heading agreement no longer expands this gate; a distant bag on the other
+  side of the line cannot inherit a loaded bag's history and emit a false unload.
+  The old `stitch_heading_radius` JSON key remains accepted for compatibility
+  but no longer changes this gate.
 
 Override with `--tracker-max-age N`, `detector.tracker_max_age` in JSON, or the
 live API's `tracker_max_age` field.
@@ -204,6 +210,21 @@ the tailgate and detection habitually starts at the tailgate:
 { "counter": { "allow_handover_unload": true } }
 ```
 
+### Problem D — a loading run emitted an unload for a different track
+
+In the recorded loading run, unload events reused global IDs that had just been
+counted as loaded, but the unloads came from different tracker IDs. One
+reproducible case was a new dock-side track appearing after a short gap and a
+large position jump from a loaded truck-side track. The old heading-based
+stitching radius allowed that fragment to inherit the loaded bag's line-crossing
+history, so its dock-side observation passed the unload gate.
+
+The stitch radius is now limited to `min(stitch_max_radius, stitch_radius +
+stitch_speed * gap_frames)`, even when the candidate heading matches. Defaults
+are tighter (`0.08` initial radius, `0.02` normalized units per missing frame,
+`0.35` maximum radius). This keeps plausible dropout recovery while rejecting
+the reproduced cross-line jump.
+
 ---
 
 ## 5. Files changed for this work
@@ -247,10 +268,12 @@ in `COMMANDS.md` and `README.md`.
     "cross_line_tolerance": 0.01,
     "cross_max_frames": 90,
     "allow_handover_unload": false,
+    "stitch_radius": 0.08,
+    "stitch_speed": 0.02,
+    "stitch_max_radius": 0.35,
     "stitch_seconds": 2.5,
     "history_seconds": 3.0,
-    "stitch_switch_radius": 0.15,
-    "stitch_heading_radius": 0.6
+    "stitch_switch_radius": 0.15
   }
 }
 ```
@@ -261,7 +284,7 @@ in `COMMANDS.md` and `README.md`.
 | Bag crosses but is not counted | move `cross_line` toward the dock, or raise `cross_max_frames` |
 | Line jitter causes flip-flops | raise `cross_line_tolerance` |
 | ID changes after a 30-frame dropout | raise `tracker_max_age` / `tracker_max_center_dist` |
-| Unrelated bags merged after a gap | lower `tracker_max_center_dist` / `stitch_heading_radius` |
+| Unrelated bags merged after a gap | lower `stitch_speed` / `stitch_max_radius` |
 | A count before an observed finite-segment crossing | line gating is mandatory; check tracker continuity and line placement |
 | Genuine hand-downs at the tailgate are missed | set `counter.allow_handover_unload: true` |
 
@@ -271,7 +294,7 @@ in `COMMANDS.md` and `README.md`.
 
 ```
 .venv/bin/python -m pytest -q
-113 passed
+124 passed
 ```
 
 Regression results:

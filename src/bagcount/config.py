@@ -84,18 +84,16 @@ class CounterConfig:
     # Keep fragmented track history long enough to bridge detector dropouts.
     stitch_seconds: float = 2.5
     history_seconds: float = 3.0
-    # ID-switch stitching: a new track appearing within
-    # min(stitch_max_radius, stitch_radius + stitch_speed * gap_frames)
-    # (normalised units) of a track lost no more than stitch_max_gap frames ago
-    # inherits its zone history. A bag being lifted onto a shoulder jumps up to
-    # ~0.05 of frame height per frame at 8 fps.
+    # ID-switch stitching uses a frame-gap-scaled movement gate in normalized
+    # coordinates. A heading match cannot expand this radius.
     stitch_radius: float = 0.08
-    stitch_speed: float = 0.03
-    stitch_max_radius: float = 0.30
+    stitch_speed: float = 0.02
+    stitch_max_radius: float = 0.35
     stitch_max_gap: int = 16
     stitch_switch_frames: int = 30
     stitch_switch_radius: float = 0.15
-    stitch_heading_radius: float = 0.6
+    # Legacy config key; heading no longer bypasses the movement gate.
+    stitch_heading_radius: float = 0.15
     # Once a lost track has been adopted, only fragments born within this many
     # frames of that adoption may adopt it too (siblings of one bag); a later
     # newcomer is a different bag picked up from the same spot.

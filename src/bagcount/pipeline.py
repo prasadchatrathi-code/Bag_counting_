@@ -285,6 +285,72 @@ class Pipeline:
             return ""
         return (self.wall_start + timedelta(seconds=t)).strftime("%H:%M:%S")
 
+    def run_images(self, source: str | Path) -> dict[str, object]:
+        """Detect bags in every image in a directory and save annotated copies."""
+        image_dir = Path(source)
+        if not image_dir.is_dir():
+            raise RuntimeError(f"image source is not a directory: {image_dir}")
+        extensions = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
+        images = sorted(p for p in image_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in extensions)
+        if not images:
+            raise RuntimeError(f"no supported images found in {image_dir}")
+
+        annotated_dir = self.out / "annotated"
+        annotated_dir.mkdir(parents=True, exist_ok=True)
+        detections_path = self.out / "detections.csv"
+        d = self.cfg.detector
+        image_count = images_with_bags = bag_boxes = 0
+        with detections_path.open("w", newline="") as csv_file:
+            writer = csv.writer(csv_file)
+            writer.writerow(["image", "detection_index", "class_name", "x1", "y1", "x2", "y2"])
+            for image_path in images:
+                frame = cv2.imread(str(image_path))
+                if frame is None:
+                    raise RuntimeError(f"cannot read image: {image_path}")
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                detections = self.model.predict(
+                    rgb, threshold=d.conf, imgsz=d.resolution
+                )
+                annotated = frame.copy()
+                image_bag_boxes = []
+                if detections is not None and len(detections.xyxy) > 0:
+                    for box, class_id in zip(detections.xyxy, detections.class_id):
+                        if int(class_id) == self.bag_cls:
+                            coords = tuple(float(value) for value in box)
+                            image_bag_boxes.append(coords)
+                            x1, y1, x2, y2 = (int(value) for value in coords)
+                            cv2.rectangle(annotated, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                            cv2.putText(annotated, d.bag_class, (x1, max(14, y1 - 4)),
+                                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+                output_image = annotated_dir / image_path.name
+                if not cv2.imwrite(str(output_image), annotated):
+                    raise RuntimeError(f"cannot write annotated image: {output_image}")
+                for detection_index, (x1, y1, x2, y2) in enumerate(image_bag_boxes, start=1):
+                    writer.writerow([image_path.name, detection_index, d.bag_class,
+                                     round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2)])
+                image_count += 1
+                images_with_bags += bool(image_bag_boxes)
+                bag_boxes += len(image_bag_boxes)
+
+        report = {
+            "source": str(image_dir),
+            "model": {"weights": d.weights,
+                      "backend": getattr(self.model, "backend", "onnx" if self.onnx else "checkpoint"),
+                      "device": d.device, "confidence": d.conf,
+                      "resolution": getattr(self.model, "imgsz", d.resolution),
+                      "bag_class": d.bag_class},
+            "images": {"processed": image_count, "with_bags": images_with_bags},
+            "bag_boxes_total": bag_boxes,
+            "artifacts": {"detections_csv": str(detections_path),
+                          "annotated_images": str(annotated_dir)},
+        }
+        summary_path = self.out / "summary.json"
+        summary_path.write_text(json.dumps(report, indent=2))
+        print(f"processed {image_count} images; {bag_boxes} bag detections; files in {self.out}",
+              flush=True)
+        return report
+
     # -- main loop ---------------------------------------------------------
     def run(self, source: str, max_frames: int = 0, start_s: float = 0.0,
             duration_s: float = 0.0) -> RunSummary:
