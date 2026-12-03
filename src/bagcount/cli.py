@@ -12,9 +12,8 @@ import signal
 from datetime import datetime
 from pathlib import Path
 
-from scripts.utils.select_counting_zones import select_video_zones
-
 from .config import Config, Zones
+from .zone_select import select_video_zones
 from .pipeline import Pipeline, parse_line, parse_time
 
 
@@ -34,6 +33,12 @@ def main() -> None:
     ap.add_argument("--iou", type=float, default=None, help="tracker IoU gate (default 0.5)")
     ap.add_argument("--tracker-max-age", type=int, default=None, metavar="FRAMES",
                     help="keep a lost track id alive for this many frames (default 30)")
+    ap.add_argument("--confirm-frames", type=int, default=None, metavar="FRAMES",
+                    help="frames the bag must stay in the destination zone after crossing (default 5)")
+    ap.add_argument("--min-cross-travel", type=float, default=None, metavar="DIST",
+                    help="minimum normalised travel after crossing (default 0.02)")
+    ap.add_argument("--tail-frames", type=int, default=None, metavar="FRAMES",
+                    help="tracking-tail length in frames (default 30)")
     ap.add_argument("--line", type=parse_line, default=None, metavar="X1,Y1,X2,Y2",
                     help="count line in normalised 0..1 coordinates, e.g. 0.28,0.68,0.78,0.68")
     ap.add_argument("--select-coordinates", action="store_true",
@@ -72,6 +77,12 @@ def main() -> None:
         ap.error("--max-frames must be non-negative")
     if a.tracker_max_age is not None and a.tracker_max_age < 0:
         ap.error("--tracker-max-age must be non-negative")
+    if a.confirm_frames is not None and a.confirm_frames < 1:
+        ap.error("--confirm-frames must be at least 1")
+    if a.min_cross_travel is not None and a.min_cross_travel < 0:
+        ap.error("--min-cross-travel must be non-negative")
+    if a.tail_frames is not None and a.tail_frames < 2:
+        ap.error("--tail-frames must be at least 2")
     if a.duration and a.end is not None:
         ap.error("use either --duration or --end, not both")
     if a.max_frames and a.duration:
@@ -97,6 +108,12 @@ def main() -> None:
         base_cfg.detector.iou = a.iou
     if a.tracker_max_age is not None:
         base_cfg.detector.tracker_max_age = a.tracker_max_age
+    if a.confirm_frames is not None:
+        base_cfg.counter.confirm_frames = a.confirm_frames
+    if a.min_cross_travel is not None:
+        base_cfg.counter.min_cross_travel = a.min_cross_travel
+    if a.tail_frames is not None:
+        base_cfg.detector.tail_frames = a.tail_frames
     if a.line is not None:
         base_cfg.zones.cross_line = a.line
     if a.device is not None:

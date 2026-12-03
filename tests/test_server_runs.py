@@ -16,7 +16,7 @@ def test_nested_output_runs_are_discovered(tmp_path, monkeypatch) -> None:
         "wall_start": None,
     }))
     (run / "events.csv").write_text(
-        "idx,track_id,frame,time_s,clock,direction,inferred,x,y,loaded,unloaded,on_truck\n"
+        "idx,track_id,frame,time_s,clock,direction,x,y,loaded,unloaded,on_truck\n"
     )
     monkeypatch.setattr(server, "OUT", tmp_path)
 

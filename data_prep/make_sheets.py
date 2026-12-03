@@ -1,6 +1,6 @@
 """Contact sheets for hand-counting ground truth.
 
-Usage: python scripts/utils/make_sheets.py clips/mid_1300.mp4 out/sheets_mid --start 0 --duration 180 --fps 2
+Usage: python data_prep/make_sheets.py clips/mid_1300.mp4 out/sheets_mid --start 0 --duration 180 --fps 2
 Each tile is stamped with the clip time in seconds; count the moment a bag's
 centre crosses the tailgate edge and record it in data/truth/<name>.csv.
 """

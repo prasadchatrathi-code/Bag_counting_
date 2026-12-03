@@ -3,7 +3,7 @@
 Usage:
   mise run check-balance -- datasets/bags_full --class bag
 
-Exits non-zero when a check fails, so it can gate training in scripts/CI.
+Exits non-zero when a check fails, so it can gate training in CI.
 """
 from __future__ import annotations
 

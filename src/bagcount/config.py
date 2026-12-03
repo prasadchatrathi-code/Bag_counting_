@@ -9,7 +9,8 @@ flip-flop).
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+import logging
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 Point = tuple[float, float]
@@ -64,6 +65,8 @@ class DetectorConfig:
     # Frames a missing detection keeps its track alive.
     tracker_max_age: int = 30
     tracker_max_center_dist: float = 1.0
+    # Length of the motion trail drawn behind each live track in annotated.mp4.
+    tail_frames: int = 30
     # Legacy keys, kept so older JSON configs still load; ignored now.
     prompts: list[str] = field(default_factory=lambda: ["person", "white sack"])
     imgsz: int = 0
@@ -79,68 +82,52 @@ class CounterConfig:
     # Minimum number of frames a track must be observed in its origin zone
     # before a transition is trusted. Filters one-frame flickers.
     min_origin_frames: int = 2
-    # Frames a track may be unseen before we finalise it.
+    # A local id that has already counted is treated as a fresh object if it
+    # reappears after any detection gap (a new bag can inherit a revived id).
+    # An id that has not counted yet keeps its state across short gaps so a
+    # crossing that is in progress is not dropped; a gap longer than this many
+    # missed frames also resets it.
+    revive_gap_frames: int = 8
+    # A count is emitted only after the track has been observed in the
+    # destination zone for this many consecutive frames following the line
+    # crossing. Stops a bag that merely straddles the line from counting.
+    confirm_frames: int = 5
+    # Minimum normalised distance the anchor must travel from the point where
+    # it crossed the line to the confirming frame. A stationary bag whose box
+    # jitters across the line never travels this far, so it never counts.
+    min_cross_travel: float = 0.02
+    # Frames a track may be unseen before it is forgotten.
     max_lost_frames: int = 24
-    # Keep fragmented track history long enough to bridge detector dropouts.
-    stitch_seconds: float = 2.5
+    # Bounds how long a lost track's state is retained (memory only; ids are
+    # never stitched to one another).
     history_seconds: float = 3.0
-    # ID-switch stitching uses a frame-gap-scaled movement gate in normalized
-    # coordinates. A heading match cannot expand this radius.
-    stitch_radius: float = 0.08
-    stitch_speed: float = 0.02
-    stitch_max_radius: float = 0.35
-    stitch_max_gap: int = 16
-    stitch_switch_frames: int = 30
-    stitch_switch_radius: float = 0.15
-    # Legacy config key; heading no longer bypasses the movement gate.
-    stitch_heading_radius: float = 0.15
-    # Once a lost track has been adopted, only fragments born within this many
-    # frames of that adoption may adopt it too (siblings of one bag); a later
-    # newcomer is a different bag picked up from the same spot.
-    stitch_sibling_frames: int = 0
-    # A newcomer this close to a track seen in the same frame is a duplicate
-    # box on the same bag: it copies that live track rather than a lost one.
-    duplicate_radius: float = 0.06
-    # ...or whose box is a "carrier box" of a live track's box (or vice versa):
-    # the detector sometimes boxes bag + carrier as one bag. Such a box shares
-    # the top edge and x-range of the tight bag box and extends further down.
-    carrier_x_margin: float = 0.03
-    carrier_top_tol: float = 0.08
-    carrier_min_extra_height: float = 0.08
-    # Hand-up handover: a new track born in the transit band, or inside the
-    # truck zone within handover_edge_dist of its boundary (the tailgate), is
-    # a bag lifted off the pile whose own track only started after the lift
-    # (the pile's track stays on the next bag beneath). It is given dock
-    # history provisionally and counted once it has moved at least
-    # handover_min_travel further from the tailgate than where it was born.
-    # A static bag on the bed re-detected near the tailgate never moves, and a
-    # false "bag" on a worker's head drifting along the tailgate never gets
-    # further from it, so neither counts.
-    handover_edge_dist: float = 0.25
-    handover_min_travel: float = 0.06
-    # The reverse handover (stack-top phase): a track born inside the truck
-    # zone at the tailgate that then travels handover_min_travel into the dock
-    # was handed *down* and counts as unloaded, once it has been seen on the
-    # dock for this many frames. A bag that dips below the tailgate for a
-    # moment and comes back is not an unload (and not a reload).
-    handover_unload_frames: int = 8
-    # Ambiguous tailgate-born truck-to-dock trajectories are disabled by
-    # default; enable only in scenes where bags are handed down there.
-    allow_handover_unload: bool = False
-    # A track id the tracker revives after at least this many unseen frames,
-    # inside the zone it was settled in, after its bag was already counted
-    # leaving that zone, is the next bag picked up from the same spot.
-    revive_gap_frames: int = 4
-    # If a settled track is last seen in the transit band heading for the
-    # other zone and is then lost, count the transition (flagged inferred).
-    infer_lost_in_transit: bool = True
-    # Fragments of one bag's track share a root id; a second event from the
-    # same root and direction within this many frames is dropped.
-    dedup_frames: int = 80
 
     def __post_init__(self) -> None:
         if not self.require_line_crossing:
             raise ValueError("count-line gating is mandatory; require_line_crossing cannot be false")
+        if self.confirm_frames < 1:
+            raise ValueError("confirm_frames must be at least 1")
+        if self.min_cross_travel < 0:
+            raise ValueError("min_cross_travel must be non-negative")
+        if self.revive_gap_frames < 0:
+            raise ValueError("revive_gap_frames must be non-negative")
+
+
+log = logging.getLogger("bagcount.config")
+
+
+def _known_kwargs(cls, raw: dict, section: str) -> dict:
+    """Drop legacy/unknown JSON keys so old configs still load.
+
+    Older configs carried counter keys for ID stitching and handover rules that
+    no longer exist. Ignoring them with a warning keeps those files usable
+    without silently changing the new local-id counting behaviour.
+    """
+    allowed = {f.name for f in fields(cls)}
+    ignored = sorted(set(raw) - allowed)
+    if ignored:
+        log.warning("ignoring legacy/unknown %s config keys: %s", section, ", ".join(ignored))
+    return {key: value for key, value in raw.items() if key in allowed}
 
 
 @dataclass
@@ -161,8 +148,8 @@ class Config:
                 dock=[tuple(p) for p in z.get("dock", DEFAULT_DOCK)],
                 cross_line=z.get("cross_line"),
             ),
-            detector=DetectorConfig(**raw.get("detector", {})),
-            counter=CounterConfig(**raw.get("counter", {})),
+            detector=DetectorConfig(**_known_kwargs(DetectorConfig, raw.get("detector", {}), "detector")),
+            counter=CounterConfig(**_known_kwargs(CounterConfig, raw.get("counter", {}), "counter")),
         )
 
     def dump(self, path: str | Path) -> None:

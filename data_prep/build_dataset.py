@@ -5,7 +5,7 @@ Rules let us drop frames that a particular labeller is known to get wrong,
 e.g. a self-labelled round from a model that was blind to the first hour.
 
 Usage:
-  python scripts/legacy/build_dataset.py datasets/bags_v5 \
+  python data_prep/build_dataset.py datasets/bags_v5 \
       --src datasets/bags_v3 --drop-prefix early_ --drop-full-before 4200 \
       --src datasets/bags_v4 --drop-prefix early_ --drop-full-before 4200 --keep-every 2 \
       --src datasets/owl_early \

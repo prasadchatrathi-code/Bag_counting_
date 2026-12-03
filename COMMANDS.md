@@ -27,7 +27,7 @@ spaces should be quoted. Run any Python entry point's help with
 
 ## Bag-only data workflow
 
-The `data-*` tasks all use `scripts/workflow/data_pipeline.py`. By default,
+The `data-*` tasks all use `data_prep/pipeline.py`. By default,
 the workflow root is `datasets/workflow`; generated data is under
 `<root>/dataset/`. Use `--root DIR` to select another root, or use
 `--project DIR --name NAME` together to use `DIR/NAME`. Do not combine
@@ -156,6 +156,9 @@ Output folder options are either `--out DIR` or the pair `--project DIR
 | `--debug` | Write track/debug information to `debug.log`. |
 | `--iou VALUE` | IoU gate for tracker association (default `0.5`). |
 | `--tracker-max-age N` | Frames to keep a missed track available for matching (default `30`). |
+| `--confirm-frames N` | Consecutive destination-zone frames required after the line crossing (default `5`). |
+| `--min-cross-travel DIST` | Minimum normalised travel from the crossing point before counting (default `0.02`). |
+| `--tail-frames N` | Tracking-tail length in annotated frames (default `30`). |
 | `--line X1,Y1,X2,Y2` | Explicit normalized count line coordinates (each 0–1). |
 | `--wall-start ISO-TIME` | Camera wall clock corresponding to source time zero. |
 
@@ -181,15 +184,20 @@ with `--config out/manual_zones/selected_zones.json`.
 
 The counter uses configured truck and dock zones. A `loaded` event is a
 dock-to-truck crossing; `unloaded` is truck-to-dock. The default line is
-derived from the zones. Only observed movement across the finite line segment
-can count; line extensions, zone-only transitions, and a track's initial
-position do not count as crossings. `--line` or `zones.cross_line` can override it. Outputs
+derived from the zones. Counting is strictly per local tracker id: the id must
+cross the finite line segment, enter the destination zone, stay there for
+`--confirm-frames` consecutive frames (default `5`), and travel at least
+`--min-cross-travel` from the crossing point. Line extensions, zone-only
+transitions, a track's initial position, and a stationary bag whose box jitters
+do not count. `--line` or `zones.cross_line` can override the line. Outputs
 include `events.csv`, `summary.json`, `frame_times.csv`, event thumbnails in
-`events/`, and `annotated.mp4` if requested.
+`events/`, and `annotated.mp4` if requested. Annotated output draws a coloured
+tracking tail behind each live id.
 
-`events.csv` contains the current `track_id` and a stable `global_id`. When the
-tracker changes IDs for the same bag, fragments share the same global identity;
-that identity's flow state prevents duplicate same-direction events.
+`events.csv` contains only the local `track_id`; there is no `global_id`.
+Tracker ID changes start fresh, so a new fragment cannot inherit an earlier
+bag's crossing. A single id may count once in each direction (loaded, then
+unloaded) but never the same direction twice.
 
 To detect bags independently in each image in a directory (without temporal
 tracking or load/unload counts), pass the directory as the source with
@@ -275,7 +283,7 @@ the project's tracker, zones,
 counter, and output format:
 
 ```bash
-mise exec -- python scripts/run_yolo_count.py \
+mise exec -- python inference/run_yolo_count.py \
   "/path/to/video with spaces.mp4" \
   --weights /path/to/best.pt --out out/yolo_run \
   --conf 0.65 --start 1hr28m00 --end 1hr29m28 \
@@ -293,11 +301,191 @@ select a time window (times use the same formats as `count`); `--video` writes
 the annotated video; `--max-frames` limits a run; and `--bag-class` selects
 the model class name to count (default `bag`). Supply either `--end` or
 `--duration`, not both. Run help with
-`mise exec -- python scripts/run_yolo_count.py --help`.
+`mise exec -- python inference/run_yolo_count.py --help`.
+
+## Counting video with a YOLO-seg or RF-DETR checkpoint
+
+`mise run count-seg` runs the same zones → tracker → `TransitionCounter`
+pipeline as `count`, but uses YOLO-seg or RF-DETR checkpoints. For segmentation
+models each mask's extent becomes the tracked box; RF-DETR detection checkpoints
+use their box extents directly. It accepts:
+- Ultralytics YOLO-seg checkpoints (`*-seg.pt`, auto-detected)
+- RF-DETR segmentation checkpoints (`checkpoint_best_total.pth`,
+  `checkpoint_best_ema.pth`, …) via `--backend rfdetr`
+- RF-DETR detection checkpoints (`.pth`; boxes only, no masks)
+
+```bash
+# Basic run: writes the next run_NNN folder under --out.
+mise run count-seg -- path/to/video.mp4 \
+  --weights seg_model/best.pt \
+  --out out/seg --device cpu --video
+
+# Window + strict tracker settings, matching a count run.
+mise run count-seg -- "/path/to/video with spaces.mp4" \
+  --weights seg_model/best.pt \
+  --config configs/config_strict.json \
+  --out out/seg --start 16m --end 33m \
+  --conf 0.80 --device cpu --video
+
+# RF-DETR segmentation checkpoint (.pth); backend is auto-detected,
+# or pass --backend rfdetr explicitly.
+mise run count-seg -- path/to/video.mp4 \
+  --weights seg_model/checkpoint_best_total.pth \
+  --config configs/config_strict.json \
+  --out out/seg --start 16m --end 33m \
+  --conf 0.40 --device cpu --video
+```
+
+`--weights` must be a checkpoint that returns masks. A detection checkpoint such
+as `models/pt_files/bag_counting_v11_v1.pt` loads but produces no masks. RF-DETR
+scores are typically lower than YOLO's, so start around `--conf 0.30`–`0.50`.
+Each invocation creates the next numbered folder under `--out`
+(`out/seg/run_001`, `out/seg/run_002`, …), so earlier results are preserved.
+
+Artifacts are the same as `count`: `events.csv`, `events/`, `summary.json`,
+`frame_times.csv`, and `annotated.mp4` when `--video` is used.
+
+| Option | Meaning |
+|---|---|
+| `SOURCE` | Video file or stream URL (positional). |
+| `--weights PATH` | Required YOLO-seg `.pt` or RF-DETR `.pth` checkpoint (detection or segmentation). |
+| `--backend` | `auto` (default), `yolo`, or `rfdetr`. Auto picks `rfdetr` for `.pth`/`.ckpt`. |
+| `--out DIR` | Output root; each run goes in the next `run_NNN` subfolder (default `out/seg`). |
+| `--config JSON` | Zones, detector, and counter settings. |
+| `--conf VALUE` | Detection confidence threshold. |
+| `--device DEVICE` | `cpu`, `cuda`, `cuda:0`, or `mps`. |
+| `--resolution N` | YOLO input resolution (RF-DETR uses the checkpoint's own resolution). |
+| `--iou VALUE` | IoU gate for tracker association. |
+| `--tracker-max-age N` | Frames to keep a missed track available for matching. |
+| `--line X1,Y1,X2,Y2` | Explicit normalized count line (cannot combine with `--select-coordinates`). |
+| `--select-coordinates` | Pick truck/dock zones and count line from the frame at `--start`. |
+| `--start TIME` | Seek into the source (seconds, `2m`, `1hr26m30`, `MM:SS`, `HH:MM:SS`). |
+| `--duration TIME` / `--end TIME` | Process a length, or stop at an absolute source time. Use one. |
+| `--max-frames N` | Cap frames; mutually exclusive with `--duration`. |
+| `--fps N` | Override source FPS for timestamps. |
+| `--wall-start ISO-TIME` | Camera wall clock at frame 0. |
+| `--video` | Write `annotated.mp4` (with mask overlays when the checkpoint is a seg model). |
+
+### Select ROI for `count-seg`
+
+Add `--select-coordinates` to pick the truck polygon, dock polygon, and
+two-point count line from the frame at `--start` before inference:
+
+```bash
+mise run count-seg -- path/to/video.mp4 \
+  --weights seg_model/best.pt \
+  --out out/seg \
+  --start 16m --end 33m --conf 0.80 --device cpu --video \
+  --select-coordinates
+```
+
+Click the points; press Enter to finish each shape, `R` to reset, Backspace to
+undo a point, or Esc to cancel. The picks are used for that run and saved to
+`out/seg/run_NNN/selected_zones.json`, which can be reused later:
+
+```bash
+mise run count-seg -- path/to/video.mp4 \
+  --weights seg_model/best.pt \
+  --config out/seg/run_001/selected_zones.json \
+  --out out/seg --device cpu --video
+```
+
+To pick the ROI without running inference, use the standalone picker:
+
+```bash
+mise run seg-zones -- --source path/to/video.mp4 \
+  --out configs/zones.json --frame 0
+
+# Equivalent without the mise task:
+mise exec -- python -m bagcount.zone_select \
+  --source path/to/video.mp4 --out configs/zones.json --frame 0
+```
+
+`--frame` defaults to `0` (use e.g. `--frame 9600` for the 8-minute mark at
+20 fps). `--force` overwrites an existing JSON file. The saved file is
+normalized and works as `--config` for both `count` and `count-seg`.
+
+### Auto-folder YOLO11 inference with masks
+
+`mise run yolo-infer` runs plain Ultralytics YOLO inference over a time window.
+It does **not** use zones, tracking or bag-counting logic. For a YOLO-seg
+checkpoint it saves a bright, colour-coded per-frame instance mask PNG in
+`masks/`, a real-frame `preview.jpg` with mask overlays, and draws the masks
+into `annotated.mp4` via the model's `plot()` renderer. `detections.csv` holds
+per-box class/confidence/coordinates, and `summary.json` / `run_info.json`
+record the window and settings.
+
+A fresh output folder is created from the source name and the requested
+start/end times, with `_run2`, `_run3`, ... added when the same window is run
+again.
+
+```bash
+mise run yolo-infer -- assets/bags-loading-clip-5min.mp4 \
+  --weights models/pt_files/bag_counting_v11_v1.pt \
+  --start 1m --end 2m --conf 0.35 --device cpu
+
+# YOLO-seg: mask PNGs and annotated.mp4 are written by default.
+mise run yolo-infer -- video.mp4 \
+  --weights seg_model/best.pt \
+  --out-root out/yolo_inference \
+  --start 16m --end 33m --conf 0.80 --device cpu --imgsz 640
+
+# Seg model but only the annotated video and CSV (skip the mask PNGs).
+mise run yolo-infer -- video.mp4 \
+  --weights seg_model/best.pt --out-root out/seg_infer \
+  --start 16m --end 33m --conf 0.80 --device cpu --no-masks
+```
+
+The video and `--weights` are the only required inputs; outputs go under
+`out/yolo_inference/` unless `--out-root` is set. Times accept seconds,
+`1hr28m30`, `MM:SS`, or `HH:MM:SS`. For a seg checkpoint, masks are written to
+`masks/mask_NNNNNN.png` only for frames that contain detections; `preview.jpg`
+is JPEG, not PNG. Use `--no-masks` or `--no-video` to disable those outputs, and
+`--name` to override the generated folder name. See
+`mise run yolo-infer -- --help` for all options.
+
+### Plain RF-DETR inference (detection or segmentation)
+
+`mise run rfdetr-infer` is the RF-DETR equivalent of `yolo-infer`: no zones,
+tracking, or counting, just per-frame predictions with an annotated video, a
+detection CSV and a summary. It accepts checkpoints saved by Roboflow's `rfdetr`
+trainer (`checkpoint_best_total.pth`, `checkpoint_best_ema.pth`, …). Segmenta-
+tion checkpoints also write per-frame mask PNGs; detection checkpoints skip
+masks and record `"task": "detect"` in the summary.
+
+```bash
+# RF-DETR segmentation checkpoint: mask PNGs and annotated.mp4 by default.
+mise run rfdetr-infer -- "/path/to/video with spaces.mp4" \
+  --weights seg_model/checkpoint_best_total.pth \
+  --out-root out/rfdetr_inference \
+  --start 16m --end 33m --conf 0.40 --device cpu
+
+# RF-DETR detection checkpoint: boxes/labels only, no mask PNGs.
+mise run rfdetr-infer -- path/to/video.mp4 \
+  --weights seg_model/rfdetr_detect_best.pth \
+  --out-root out/rfdetr_detection \
+  --start 16m --end 33m --conf 0.50 --device cpu
+
+# Segmentation checkpoint but only the annotated video and CSV.
+mise run rfdetr-infer -- path/to/video.mp4 \
+  --weights seg_model/checkpoint_best_total.pth \
+  --out-root out/rfdetr_inference \
+  --start 16m --end 33m --conf 0.40 --device cpu --no-masks
+```
+
+Outputs mirror `yolo-infer`: `annotated.mp4`, `preview.jpg`, `detections.csv`,
+and `summary.json`/`run_info.json`; segmentation checkpoints add
+`masks/mask_NNNNNN.png` for frames with detections. `--device` defaults to
+`auto` (CUDA when available). RF-DETR confidence scores run lower than YOLO's,
+so start around `0.30`–`0.50`. CPU inference is slow; a GPU is strongly
+recommended for long windows.
+
+The package is installed by `uv sync`/`mise run install` (declared in
+`pyproject.toml`). Run `mise run rfdetr-infer -- --help` for all options.
 
 ### Run the standalone counter in Google Colab
 
-The standalone `scripts/colab_yolo_count.py` does not import this repository's
+The standalone `inference/colab_yolo_count.py` does not import this repository's
 Python package. In a Colab notebook, install Ultralytics and mount Drive if the
 video and weights are stored there:
 
@@ -307,7 +495,7 @@ from google.colab import drive
 drive.mount('/content/drive')
 ```
 
-Copy `scripts/colab_yolo_count.py` into the Colab session (for example, upload
+Copy `inference/colab_yolo_count.py` into the Colab session (for example, upload
 it to `/content/`), then run:
 
 ```bash
@@ -410,7 +598,8 @@ splitting, augmenting, and training a single-class bag detector.
 
 This list mirrors the tasks declared in `mise.toml`:
 
-`install`, `clip`, `count`, `label`, `review`, `review-all`, `sheets`,
-`propagate`, `merge`, `train`, `test`, `verify`, `check`, `check-labels`,
-`check-balance`, `eval`, `eval-all`, `export`, `serve`, `data`,
-`data-prepare`, `data-review`, `data-split`, `data-augment`, and `data-train`.
+`install`, `clip`, `count`, `count-seg`, `yolo-infer`, `rfdetr-infer`,
+`seg-zones`, `label`, `review`, `review-all`, `sheets`, `propagate`, `merge`,
+`train`, `test`, `verify`, `check`, `check-labels`, `check-balance`, `eval`,
+`eval-all`, `export`, `serve`, `data`, `data-prepare`, `data-review`,
+`data-split`, `data-augment`, and `data-train`.

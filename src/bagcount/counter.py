@@ -2,31 +2,30 @@
 
 Pure logic, no video or model dependencies, so it is unit-testable with
 synthetic tracks. Feed it the tracked bag positions for each frame; it emits
-an Event only after a bag crosses the configured count line in the matching
-direction: dock -> truck is `loaded`, truck -> dock is `unloaded`. Zone dwell
-is still required before an event is trusted, so a bag shaking on the line or
-briefly entering a polygon does not count.
+an Event only when **one local tracker id** does all of the following:
+
+1. physically crosses the configured finite count segment,
+2. enters the destination zone (truck for `loaded`, dock for `unloaded`),
+3. stays in that destination zone for `confirm_frames` consecutive frames
+   (default 5), and
+4. moves at least `min_cross_travel` away from the point where it crossed.
+
+Counting is strictly per local tracker id. There is no global-ID stitching
+across ID changes: a new tracker id always starts with fresh line/zone state, so
+it can never inherit an earlier bag's crossing and fabricate a count. An id that
+has already counted and then reappears after a detection gap is also reset, so
+a new bag that inherits a revived tracker id can still be counted.
 """
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field
 from enum import Enum
 
 import numpy as np
 import cv2
 
 from .config import CounterConfig, Point, Zones
-
-Box = tuple[float, float, float, float]
-
-
-def is_carrier_box(loose: Box, tight: Box, x_margin: float, top_tol: float, min_extra: float) -> bool:
-    """True if `loose` looks like a bag + carrier box around the tight bag box
-    `tight`: same x-range (within margin), same top edge, much taller."""
-    return (loose[0] >= tight[0] - x_margin and loose[2] <= tight[2] + x_margin
-            and abs(loose[1] - tight[1]) <= top_tol
-            and loose[3] >= tight[3] + min_extra)
 
 
 def _dist(a: Point, b: Point) -> float:
@@ -93,15 +92,11 @@ class Event:
     direction: Direction
     origin_frame: int  # last frame seen in the origin zone
     xy: Point  # anchor position (normalised) at the moment of the event
-    inferred: bool = False  # True if the track vanished in transit and the
-    # destination was inferred from its heading rather than observed
-    global_id: int = 0  # stable bag identity shared by every tracker fragment
 
 
 @dataclass
 class TrackState:
     track_id: int
-    root: int = -1  # stable global bag identity shared across track fragments
     zone: Zone = Zone.TRANSIT  # last *settled* zone
     settled_frames: int = 0  # consecutive frames observed in `zone`
     pending: Zone | None = None  # zone we are tentatively in
@@ -109,26 +104,27 @@ class TrackState:
     last_seen: int = 0
     last_zone_frame: int = 0
     xy: Point = (0.0, 0.0)
-    heading: Zone | None = None  # while in transit: the zone we are nearer to
-    adopted_frame: int | None = None  # frame a successor first inherited this track
-    box: Box | None = None  # normalised (x1, y1, x2, y2) when the caller supplies boxes
+    last_z: Zone = Zone.TRANSIT  # zone of the most recent observation
     born_xy: Point = (0.0, 0.0)
     born_frame: int = 0
     born_zone: Zone = Zone.TRANSIT
-    provisional: bool = False
-    dock_frames: int = 0
-    last_z: Zone = Zone.TRANSIT  # zone of the most recent observation (settled or not)
-    inferred_emitted: bool = False  # an inferred event has already been emitted for this loss
     # Line-crossing state. `line_side` uses the classifier's raw sign (+/-1);
-    # `crossed_direction` latches the most recent dock->truck / truck->dock
-    # crossing so a later zone settle can be gated on it.
+    # `crossed_direction` latches the most recent finite-segment crossing.
     line_side: int | None = None
     line_previous_xy: Point | None = None
     crossed_direction: Direction | None = None
     crossed_frame: int = -1
-    # Direction of the last settled zone change. Used when a custom line sits
-    # inside a zone: the crossing can be the final gate for that same change.
+    crossed_from_xy: Point | None = None
+    crossed_origin_frame: int = -1
+    crossed_origin_ok: bool = False
+    # Consecutive frames observed in the crossing's destination zone.
+    confirm_frames: int = 0
+    # Direction of the last settled zone change; lets a line drawn inside a
+    # zone be validated against the real zone transition.
     zone_change_direction: Direction | None = None
+    # Directions already counted for this local tracker id (a bag may load and
+    # later unload with the same id, but never counts the same direction twice).
+    emitted: set[Direction] = field(default_factory=set)
 
 
 class ZoneClassifier:
@@ -220,37 +216,11 @@ class TransitionCounter:
     def __init__(self, zones: Zones, cfg: CounterConfig | None = None, fps: float = 30.0):
         self.cfg = cfg or CounterConfig()
         self.zc = ZoneClassifier(zones, self.cfg.cross_line_tolerance)
-        # Time-based windows keep the same config usable at 8 fps and 30 fps.
-        self.stitch_gap = max(int(self.cfg.stitch_max_gap), round(self.cfg.stitch_seconds * fps))
+        # Prune lost track history after this many frames. There is no
+        # cross-id stitching any more, so this only bounds memory.
         self.history_gap = max(int(self.cfg.max_lost_frames), round(self.cfg.history_seconds * fps))
         self.tracks: dict[int, TrackState] = {}
         self.events: list[Event] = []
-        self._emitted: dict[tuple[int, Direction], int] = {}  # (root, dir) -> frame
-        self._root_zone: dict[int, Zone | None] = {}
-        self._next_global_id = 1
-
-    def _new_global_id(self, zone: Zone | None) -> int:
-        global_id = self._next_global_id
-        self._next_global_id += 1
-        self._root_zone[global_id] = zone
-        return global_id
-
-    def _counted_neighbour(self, st: TrackState, frame_idx: int, xy: Point) -> bool:
-        """True if this root was counted very recently and its live fragment is
-        now settled in the destination zone, close to the newcomer. That is an
-        ID switch just after a crossing. A stale fragment still sitting in the
-        origin zone is the next bag being picked up from the same spot and must
-        NOT inherit the counted root."""
-        if _dist(st.xy, xy) > self.cfg.stitch_switch_radius:
-            return False
-        for direction in (Direction.LOADED, Direction.UNLOADED):
-            seen = self._emitted.get((st.root, direction))
-            if seen is None or frame_idx - seen > self.cfg.stitch_switch_frames:
-                continue
-            settled = Zone.TRUCK if direction is Direction.LOADED else Zone.DOCK
-            if st.zone is settled:
-                return True
-        return False
 
     @property
     def loaded(self) -> int:
@@ -272,7 +242,15 @@ class TransitionCounter:
     def _direction_for_side(self, side: int) -> Direction:
         return Direction.LOADED if side == self.zc.truck_side else Direction.UNLOADED
 
-    def _init_line_state(self, st: TrackState, xy: Point, frame_idx: int) -> None:
+    @staticmethod
+    def _destination(direction: Direction) -> Zone:
+        return Zone.TRUCK if direction is Direction.LOADED else Zone.DOCK
+
+    @staticmethod
+    def _origin(direction: Direction) -> Zone:
+        return Zone.DOCK if direction is Direction.LOADED else Zone.TRUCK
+
+    def _init_line_state(self, st: TrackState, xy: Point) -> None:
         """Seed a new track's observed line side; birth is never a crossing."""
         side = self.zc.line_side(xy)
         if side == 0:
@@ -281,17 +259,35 @@ class TransitionCounter:
         st.line_side = side
         st.line_previous_xy = xy
 
-    def _observe_line(self, st: TrackState, xy: Point, frame_idx: int,
-                      out: list[Event] | None = None) -> None:
+    def _fresh_state(self, track_id: int, xy: Point, zone: Zone,
+                     frame_idx: int) -> TrackState:
+        """Build a clean state for a new object (or a revived local id)."""
+        st = TrackState(
+            track_id=track_id, zone=zone,
+            settled_frames=1 if zone is not Zone.TRANSIT else 0,
+            last_seen=frame_idx, last_zone_frame=frame_idx,
+            xy=xy, last_z=zone, born_xy=xy, born_frame=frame_idx,
+            born_zone=zone,
+        )
+        self._init_line_state(st, xy)
+        return st
+
+    def _reset_crossing(self, st: TrackState) -> None:
+        st.crossed_direction = None
+        st.crossed_frame = -1
+        st.crossed_from_xy = None
+        st.crossed_origin_frame = -1
+        st.crossed_origin_ok = False
+        st.confirm_frames = 0
+
+    def _observe_line(self, st: TrackState, xy: Point, frame_idx: int) -> None:
         """Update the side/crossing latch from a real observation. Points on
-        the line keep the previous side, so jitter cannot flip the direction.
-        If the destination zone was settled *before* the line was crossed (a
-        custom line deeper in the truck), emit at the crossing itself."""
+        the line keep the previous side, so jitter cannot flip the direction."""
         side = self.zc.line_side(xy)
         if side == 0:
             return
         if st.line_side is None:
-            self._init_line_state(st, xy, frame_idx)
+            self._init_line_state(st, xy)
             return
         if side == st.line_side:
             st.line_previous_xy = xy
@@ -299,297 +295,143 @@ class TransitionCounter:
         previous_xy = st.line_previous_xy
         st.line_side = side
         st.line_previous_xy = xy
-        st.crossed_direction = None
-        st.crossed_frame = -1
+        self._reset_crossing(st)
         if previous_xy is None or not _segments_intersect(
                 previous_xy, xy, self.zc.cross_line[0], self.zc.cross_line[1]):
             log.debug("f%d track %d crossed line extension outside count segment", frame_idx, st.track_id)
             return
-        st.crossed_direction = self._direction_for_side(side)
+        direction = self._direction_for_side(side)
+        destination = self._destination(direction)
+        # A crossing is trusted when it leaves the origin zone (or the transit
+        # band between the zones). If the line is drawn *inside* the
+        # destination zone, require the matching zone change instead; otherwise
+        # a box already deep in the truck could count by jittering the line.
+        # Observation of the crossing itself already rules out a one-frame
+        # flicker, so origin dwell is no longer a hard requirement here.
+        origin_ok = (
+            st.zone_change_direction is direction
+            if st.zone is destination
+            else True
+        )
+        st.crossed_direction = direction
         st.crossed_frame = frame_idx
-        log.debug("f%d track %d crossed count line -> %s", frame_idx, st.track_id, st.crossed_direction.value)
-        if out is None:
+        st.crossed_from_xy = previous_xy
+        st.crossed_origin_frame = st.last_zone_frame
+        st.crossed_origin_ok = origin_ok
+        log.debug("f%d track %d crossed count line -> %s (origin_ok=%s)",
+                  frame_idx, st.track_id, direction.value, origin_ok)
+
+    def _try_emit(self, st: TrackState, z: Zone, frame_idx: int,
+                  out: list[Event]) -> None:
+        """Emit only after the crossing, a destination-zone entry, and
+        `confirm_frames` consecutive observations there."""
+        direction = st.crossed_direction
+        if direction is None:
             return
-        destination = Zone.TRUCK if st.crossed_direction is Direction.LOADED else Zone.DOCK
-        if (st.zone is destination and st.zone_change_direction is st.crossed_direction
-                and st.last_zone_frame < frame_idx):
-            self._emit(Event(st.track_id, frame_idx, st.crossed_direction,
-                             st.last_zone_frame, xy), st, out)
-
-    def _line_gate_ok(self, st: TrackState, direction: Direction, frame_idx: int) -> bool:
-        """Require a real line crossing and a settled destination-zone entry."""
-        if st.crossed_direction is not direction or st.crossed_frame < 0:
-            log.debug("f%d BLOCK %s track %d root %d (no line crossing)",
-                      frame_idx, direction.value, st.track_id, st.root)
-            return False
+        destination = self._destination(direction)
+        if z is not destination:
+            st.confirm_frames = 0
+            return
         if frame_idx - st.crossed_frame > self.cfg.cross_max_frames:
-            log.debug("f%d BLOCK %s track %d root %d (stale crossing at f%d)",
-                      frame_idx, direction.value, st.track_id, st.root, st.crossed_frame)
-            return False
+            log.debug("f%d BLOCK %s track %d (stale crossing at f%d)",
+                      frame_idx, direction.value, st.track_id, st.crossed_frame)
+            self._reset_crossing(st)
+            return
+        if not st.crossed_origin_ok:
+            log.debug("f%d BLOCK %s track %d (no trusted origin)",
+                      frame_idx, direction.value, st.track_id)
+            return
         if st.line_side is not None and st.line_side != self._side_for(direction):
-            log.debug("f%d BLOCK %s track %d root %d (on opposite side)",
-                      frame_idx, direction.value, st.track_id, st.root)
-            return False
-        destination = Zone.TRUCK if direction is Direction.LOADED else Zone.DOCK
-        if (st.zone is not destination or st.last_z is not destination
-                or st.zone_change_direction is not direction
-                or st.settled_frames < self.cfg.min_origin_frames):
-            log.debug("f%d BLOCK %s track %d global %d (destination zone not settled)",
-                      frame_idx, direction.value, st.track_id, st.root)
-            return False
-        origin = Zone.DOCK if direction is Direction.LOADED else Zone.TRUCK
-        root_zone = self._root_zone.get(st.root)
-        if root_zone is not None and root_zone is not origin:
-            log.debug("f%d BLOCK %s track %d global %d (flow starts in %s)",
-                      frame_idx, direction.value, st.track_id, st.root, root_zone.value)
-            return False
-        return True
-
-    def _adopt_lost_track(self, tid: int, xy: Point, frame_idx: int, box: Box | None = None,
-                          out: list[Event] | None = None) -> TrackState:
-        """A brand-new track id appearing next to a recently lost one is almost
-        always the same bag after a detection gap (ID switch). Inherit the lost
-        track's zone history so the transition is still counted. The history is
-        copied, not moved: a bag can fragment into several new ids in one frame,
-        and the chain root de-duplicates whatever they go on to do."""
-        # Duplicate box on a bag that is tracked right now: copy the live track.
-        for st in self.tracks.values():
-            if st.last_seen != frame_idx:
-                continue
-            d = _dist(st.xy, xy)
-            carrier = False
-            if box is not None and st.box is not None:
-                c = self.cfg
-                carrier = (is_carrier_box(box, st.box, c.carrier_x_margin, c.carrier_top_tol, c.carrier_min_extra_height)
-                           or is_carrier_box(st.box, box, c.carrier_x_margin, c.carrier_top_tol, c.carrier_min_extra_height))
-            if d <= self.cfg.duplicate_radius or carrier:
-                log.debug("f%d new %d duplicates live %d (root %d, d=%.3f, carrier=%s)",
-                          frame_idx, tid, st.track_id, st.root, d, carrier)
-                return replace(st, track_id=tid, adopted_frame=None, born_frame=frame_idx)
-        live_roots = {st.root for st in self.tracks.values()
-                      if frame_idx - st.last_seen <= 1 and st.born_frame < frame_idx}
-        best, best_score = None, 1.0
-        counted_switch = False
-        for st in self.tracks.values():
-            gap = frame_idx - st.last_seen
-            if gap < 0 or gap > self.stitch_gap:
-                continue
-            d = _dist(st.xy, xy)
-            # Heading agreement cannot justify a jump beyond the motion gate.
-            radius = min(self.cfg.stitch_max_radius, self.cfg.stitch_radius + self.cfg.stitch_speed * max(gap, 0))
-            # A live fragment normally blocks adoption (it is still tracking the
-            # bag). Exception: it was just counted and the newcomer is close —
-            # that is an ID switch after the crossing, so inherit its root and
-            # zone instead of creating a second, countable bag.
-            switch = st.root in live_roots and self._counted_neighbour(st, frame_idx, xy)
-            if (st.root in live_roots and not switch) or (gap == 0 and not switch):
-                continue
-            if switch:
-                radius = max(radius, self.cfg.stitch_switch_radius)
-            if self._already_counted(st, frame_idx) and not switch:
-                # Counted leaving this zone already: a newcomer beside it is the
-                # next bag picked up from the same spot, not the same bag.
-                continue
-            if st.adopted_frame is not None and frame_idx - st.adopted_frame > self.cfg.stitch_sibling_frames:
-                continue
-            score = d / radius
-            if score < best_score:
-                best, best_score, counted_switch = st, score, switch
-        if best is None:
-            return self._handover_or_new(tid, xy, frame_idx, out)
-        if best.adopted_frame is None:
-            best.adopted_frame = frame_idx
-        log.debug("f%d new %d adopts lost %d (root %d, zone %s, gap %d, score %.2f%s)",
-                  frame_idx, tid, best.track_id, best.root, best.zone.value,
-                  frame_idx - best.last_seen, best_score, ", counted-switch" if counted_switch else "")
-        inherited = replace(best, track_id=tid, adopted_frame=None, born_frame=frame_idx)
-        # A track that was lost mid-carry before it ever settled has no origin
-        # zone. Use its heading to reconstruct one, so the eventual arrival in
-        # the destination zone can still produce a count.
-        if inherited.zone is Zone.TRANSIT and inherited.heading is not None:
-            inherited.zone = Zone.DOCK if inherited.heading is Zone.TRUCK else Zone.TRUCK
-            inherited.settled_frames = self.cfg.min_origin_frames
-        # The re-detection may itself be the crossing (bag lost just before the
-        # line, found on the far side). Inherit the old latch, else latch here.
-        self._observe_line(inherited, xy, frame_idx, out)
-        return inherited
-
-    def _handover_or_new(self, tid: int, xy: Point, frame_idx: int,
-                         out: list[Event] | None = None) -> TrackState:
-        """A new tailgate track may have provisional dock history, but no
-        line crossing is inferred from its birth position."""
-        z = self.zc.classify(xy)
-        if z is Zone.TRANSIT or (
-            z is Zone.TRUCK and self.zc.tailgate_distance(xy) <= self.cfg.handover_edge_dist
-        ):
-            log.debug("f%d new %d born near tailgate (%s): provisional dock history",
-                      frame_idx, tid, z.value)
-            st = TrackState(
-                track_id=tid, root=0, zone=Zone.DOCK,
-                settled_frames=self.cfg.min_origin_frames,
-                last_zone_frame=frame_idx, born_xy=xy, born_frame=frame_idx,
-                born_zone=z, provisional=True,
-            )
-        else:
-            st = TrackState(track_id=tid, root=0, born_xy=xy,
-                            born_frame=frame_idx, born_zone=z, zone=z)
-        self._init_line_state(st, xy, frame_idx)
-        st.root = self._new_global_id(None)
-        return st
-
-    def _travel(self, st: TrackState, xy: Point) -> float:
-        """How much further from the tailgate a track is now than where it was born."""
-        return self.zc.tailgate_distance(xy) - self.zc.tailgate_distance(st.born_xy)
-
-    def _merge_carrier_boxes(self, frame_idx: int, boxes: dict[int, Box]) -> None:
-        """Two live tracks whose boxes are a tight bag box and its carrier box
-        are one bag: give the younger the older's root so it is counted once.
-        Checked every frame because the geometry only holds once the bag is
-        lifted, which may be after both tracks were born."""
-        c = self.cfg
-        live = [self.tracks[t] for t in boxes if t in self.tracks]
-        for i, a in enumerate(live):
-            for b in live[i + 1:]:
-                if a.root == b.root:
-                    continue
-                ba, bb = boxes[a.track_id], boxes[b.track_id]
-                if (is_carrier_box(bb, ba, c.carrier_x_margin, c.carrier_top_tol, c.carrier_min_extra_height)
-                        or is_carrier_box(ba, bb, c.carrier_x_margin, c.carrier_top_tol, c.carrier_min_extra_height)):
-                    young, old = (a, b) if a.track_id > b.track_id else (b, a)
-                    log.debug("f%d track %d is a carrier box of %d: root %d -> %d",
-                              frame_idx, young.track_id, old.track_id, young.root, old.root)
-                    young.root = old.root
-
-    def _already_counted(self, st: TrackState, frame_idx: int) -> bool:
-        """True if an event has recently been emitted for this track's root in
-        the direction it would take when leaving its settled zone."""
-        if st.zone is Zone.DOCK:
-            direction = Direction.LOADED
-        elif st.zone is Zone.TRUCK:
-            direction = Direction.UNLOADED
-        else:
-            return False
-        prev = self._emitted.get((st.root, direction))
-        return prev is not None and frame_idx - prev <= self.cfg.dedup_frames
+            st.confirm_frames = 0
+            return
+        st.confirm_frames += 1
+        if st.confirm_frames < self.cfg.confirm_frames:
+            return
+        if st.crossed_from_xy is not None and _dist(st.crossed_from_xy, st.xy) < self.cfg.min_cross_travel:
+            log.debug("f%d BLOCK %s track %d (moved %.3f < %.3f from crossing)",
+                      frame_idx, direction.value, st.track_id,
+                      _dist(st.crossed_from_xy, st.xy), self.cfg.min_cross_travel)
+            return
+        if direction in st.emitted:
+            return
+        self._emit(Event(st.track_id, frame_idx, direction, st.crossed_origin_frame, st.xy), st, out)
 
     def _emit(self, ev: Event, st: TrackState, out: list[Event]) -> None:
-        if not self._line_gate_ok(st, ev.direction, ev.frame_idx):
-            return
-        key = (st.root, ev.direction)
-        self._emitted[key] = ev.frame_idx
-        destination = Zone.TRUCK if ev.direction is Direction.LOADED else Zone.DOCK
-        self._root_zone[st.root] = destination
-        ev.global_id = st.root
-        log.debug("f%d EVENT %s track %d root %d inferred=%s", ev.frame_idx, ev.direction.value, ev.track_id, st.root, ev.inferred)
+        st.emitted.add(ev.direction)
+        log.debug("f%d EVENT %s track %d", ev.frame_idx, ev.direction.value, ev.track_id)
         out.append(ev)
 
     def update(self, frame_idx: int, observations: dict[int, Point],
-               boxes: dict[int, Box] | None = None) -> list[Event]:
+               boxes: dict[int, tuple[float, float, float, float]] | None = None) -> list[Event]:
         """observations: track_id -> normalised anchor (x, y) seen this frame.
-        boxes (optional): track_id -> normalised (x1, y1, x2, y2); enables the
-        overlap test for duplicate boxes on one bag."""
+
+        `boxes` is accepted for call-site compatibility but is unused: counting
+        is strictly per local tracker id, with no duplicate/carrier/global-id
+        reconciliation.
+        """
+        del boxes
         new_events: list[Event] = []
         for tid, xy in observations.items():
-            box = boxes.get(tid) if boxes else None
-            st = self.tracks.get(tid)
             z = self.zc.classify(xy)
+            st = self.tracks.get(tid)
             if st is None:
-                st = self.tracks[tid] = self._adopt_lost_track(tid, xy, frame_idx, box, new_events)
-            elif (frame_idx - st.last_seen >= self.cfg.revive_gap_frames and z is st.zone
-                  and self._already_counted(st, frame_idx)):
-                # The tracker revived this id on a new bag at the pickup spot.
-                new_global_id = self._new_global_id(z)
-                log.debug("f%d track %d revived in %s after its bag was counted: new global id %d",
-                          frame_idx, tid, z.value, new_global_id)
-                st.root = new_global_id
-                st.pending, st.pending_frames, st.heading = None, 0, None
-                st.inferred_emitted = False
-                st.line_side, st.line_previous_xy = None, None
-                st.crossed_direction, st.crossed_frame = None, -1
-                st.zone_change_direction = None
-                st.provisional = False
+                # A new local id starts fresh. Its birth seeds the line side,
+                # so the first sighting can never look like a crossing.
+                st = self._fresh_state(tid, xy, z, frame_idx)
+                self.tracks[tid] = st
+                continue
+
+            missed = frame_idx - st.last_seen - 1
+            # The tracker can revive an id after a detection gap. If that id
+            # already counted, a new bag may have inherited it, so reset the
+            # local state instead of letting the old zone/emitted history block
+            # a legitimate second count. An id still in the middle of a
+            # crossing keeps its state across a short gap.
+            if missed > 0 and (st.emitted or missed > self.cfg.revive_gap_frames):
+                log.debug("f%d track %d revived after %d missed frames; resetting local state",
+                          frame_idx, tid, missed)
+                st = self._fresh_state(tid, xy, z, frame_idx)
+                self.tracks[tid] = st
+                continue
+
             st.last_seen = frame_idx
             st.xy = xy
-            st.box = box
             st.last_z = z
-            self._observe_line(st, xy, frame_idx, new_events)
+            self._observe_line(st, xy, frame_idx)
+
             if z is Zone.TRANSIT:
                 st.pending = None
                 st.pending_frames = 0
-                st.heading = self.zc.nearest(xy)
-                continue
-            st.heading = None
-            if z is st.zone:
+            elif z is st.zone:
                 st.pending = None
                 st.pending_frames = 0
-                if st.provisional and z is Zone.DOCK and st.born_zone is Zone.TRUCK:
-                    st.dock_frames += 1
-                    if (self.cfg.allow_handover_unload
-                            and self._travel(st, xy) >= self.cfg.handover_min_travel
-                            and st.dock_frames >= max(self.cfg.handover_unload_frames,
-                                                      self.cfg.min_origin_frames)):
-                        st.provisional = False
-                        st.settled_frames = st.dock_frames
-                        st.zone_change_direction = Direction.UNLOADED
-                        self._emit(
-                            Event(tid, frame_idx, Direction.UNLOADED, st.born_frame, xy),
-                            st, new_events,
-                        )
-                        st.last_zone_frame = frame_idx
-                    continue
                 st.settled_frames += 1
                 st.last_zone_frame = frame_idx
-                st.provisional = False
-                continue
-            # Observed in a zone different from the settled one.
-            if st.pending is z:
-                st.pending_frames += 1
             else:
-                st.pending, st.pending_frames = z, 1
-            if st.pending_frames < self.cfg.min_origin_frames:
-                continue
-            if st.provisional and self._travel(st, xy) < self.cfg.handover_min_travel:
-                continue
-            st.provisional = False
-            prev = st.zone
-            st.zone, st.settled_frames = z, st.pending_frames
-            st.pending, st.pending_frames = None, 0
-            if prev is Zone.DOCK and z is Zone.TRUCK:
-                ev = Event(tid, frame_idx, Direction.LOADED, st.last_zone_frame, xy)
-            elif prev is Zone.TRUCK and z is Zone.DOCK:
-                ev = Event(tid, frame_idx, Direction.UNLOADED, st.last_zone_frame, xy)
-            else:
-                ev = None  # first settle from TRANSIT: no event
-            st.last_zone_frame = frame_idx
-            if ev is not None:
-                st.zone_change_direction = ev.direction
-                self._emit(ev, st, new_events)
-        if boxes:
-            self._merge_carrier_boxes(frame_idx, boxes)
-        # A hand-down may be inferred after loss only when the dock destination
-        # was observed for the configured dwell and the real line crossing was
-        # recorded. Other losses never substitute heading for zone entry.
-        for st in self.tracks.values():
-            if st.inferred_emitted or frame_idx - st.last_seen <= self.cfg.max_lost_frames:
-                continue
-            if (st.provisional and st.born_zone is Zone.TRUCK and st.last_z is Zone.DOCK
-                    and self.cfg.allow_handover_unload
-                    and st.dock_frames >= max(self.cfg.handover_unload_frames,
-                                              self.cfg.min_origin_frames)
-                    and self._travel(st, st.xy) >= self.cfg.handover_min_travel):
-                st.provisional = False
-                st.settled_frames = st.dock_frames
-                st.zone_change_direction = Direction.UNLOADED
-                self._emit(
-                    Event(st.track_id, st.last_seen, Direction.UNLOADED, st.born_frame, st.xy),
-                    st, new_events,
-                )
-                st.inferred_emitted = True
-        # Bound memory: drop tracks only after the (time-based) history window.
+                if st.pending is z:
+                    st.pending_frames += 1
+                else:
+                    st.pending, st.pending_frames = z, 1
+                if st.pending_frames >= self.cfg.min_origin_frames:
+                    prev = st.zone
+                    st.zone = z
+                    st.settled_frames = st.pending_frames
+                    st.pending = None
+                    st.pending_frames = 0
+                    st.last_zone_frame = frame_idx
+                    if prev is Zone.DOCK and z is Zone.TRUCK:
+                        st.zone_change_direction = Direction.LOADED
+                    elif prev is Zone.TRUCK and z is Zone.DOCK:
+                        st.zone_change_direction = Direction.UNLOADED
+                    else:
+                        st.zone_change_direction = None
+
+            self._try_emit(st, z, frame_idx, new_events)
+
+        # Bound memory: drop tracks only after the history window. No state is
+        # shared between ids, so pruning cannot break a future count.
         stale = [t for t, s in self.tracks.items() if frame_idx - s.last_seen > self.history_gap]
         for t in stale:
             self.tracks.pop(t)
-        if frame_idx % 500 == 0:
-            self._emitted = {k: f for k, f in self._emitted.items() if frame_idx - f <= self.cfg.dedup_frames}
         self.events.extend(new_events)
         return new_events

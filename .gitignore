@@ -4,6 +4,7 @@
 /out/
 /models/
 /exports/
+/seg_model/
 
 # Virtual environments
 .venv/

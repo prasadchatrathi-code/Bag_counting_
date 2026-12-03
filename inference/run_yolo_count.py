@@ -2,7 +2,7 @@
 """Run the bag-counting pipeline with an Ultralytics YOLO11 .pt or ONNX model.
 
 Example:
-  mise run python -- scripts/run_yolo_count.py \
+  mise exec -- python inference/run_yolo_count.py \
     "/path/to/video.mp4" --weights "/path/to/best.pt" --out out/yolo_run \
     --conf 0.65 --start 1hr28m00 --end 1hr29m28 --device cpu --video
 """

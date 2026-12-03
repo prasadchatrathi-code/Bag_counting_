@@ -5,7 +5,7 @@ Samples frames from a video, runs Grounding DINO with the prompts
 person so stacked sacks are excluded), and writes YOLO-format labels.
 
 Usage:
-  python scripts/legacy/pseudo_label.py clips/full_1fps.mp4 datasets/bags --every 20 --val-every 5
+  python data_prep/pseudo_label.py clips/full_1fps.mp4 datasets/bags --every 20 --val-every 5
 
 Classes: 0 = person, 1 = bag (a sack being carried / handled).
 """

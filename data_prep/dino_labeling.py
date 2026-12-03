@@ -1,8 +1,8 @@
 """Create YOLO labels for white sack bags with Grounding DINO.
 
 Examples:
-    python dino_lableing.py /path/to/video.mp4 --out datasets/v3
-    python dino_lableing.py /path/to/image_folder --out datasets/v3 --confidence 0.30
+    python data_prep/dino_labeling.py /path/to/video.mp4 --out datasets/v3
+    python data_prep/dino_labeling.py /path/to/image_folder --out datasets/v3 --confidence 0.30
 
 Outputs are written to ``OUT/images`` and ``OUT/labels`` with a one-class
 ``OUT/data.yaml`` (class 0: sack).

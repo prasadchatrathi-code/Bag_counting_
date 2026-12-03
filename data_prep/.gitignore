@@ -1,0 +1,8 @@
+# Generated data / scratch output from SAM 3 labeling
+dataset/
+review/
+work/
+**/previews/
+__pycache__/
+*.pyc
+*.npz

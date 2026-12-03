@@ -1,0 +1,29 @@
+# SAM 3 runtime settings (see data_prep/plan.md).
+# Positive/hard-negative prompts and filters now come from data_prep/prompt.md.
+# The prompt/filter keys below are only fallbacks if that file is missing.
+# Ungated checkpoint: no personal-details form. Set to facebook/sam3 only if you
+# have accepted Meta's gated license.
+model_id: unsloth/sam3.1
+image_size: 1008          # native; use 320/392 on CPU
+dtype: bfloat16           # cuda: bfloat16/float16; cpu is forced to float32
+batch_size: 2
+device: cuda
+
+classes:
+  0:
+    name: bag
+    prompts: ["bag", "white sack", "sack being carried"]  # fallback only
+    threshold: 0.50
+    mask_threshold: 0.50
+    min_area_frac: 0.0005
+    max_area_frac: 0.25
+    polygon_epsilon: 0.002
+    nms_iou: 0.65
+
+input:
+  fps: 1.0                # video sampling; 0 = every frame
+  dedupe: true
+
+split:
+  train_ratio: 0.8
+  seed: 42

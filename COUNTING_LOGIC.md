@@ -1,8 +1,8 @@
-# Counting logic — line gating, tracker continuity and change log
+# Counting logic — local IDs, line crossing, destination confirmation
 
-This is the single reference for how bag counting works now. It explains the
-new count line, the 30-frame tracker hold, the two miscounts you observed on the
-Paramesu video, the exact code changes, and how to verify a run.
+This is the reference for how bag counting works. It covers the count line,
+the tracker, the confirmation gate, why a stationary bag no longer counts, and
+the tracking tail added to the annotated output.
 
 ---
 
@@ -10,36 +10,65 @@ Paramesu video, the exact code changes, and how to verify a run.
 
 ```text
 video frame
-  → YOLO11 / ONNX detections (class "bag")
-  → predictive IoU tracker (stable ids, 30-frame hold)
+  → YOLO11 / ONNX / YOLO-seg / RF-DETR detections (class "bag")
+  → predictive IoU tracker (one local id per bag, 30-frame hold)
   → zone classifier (truck / dock / transit polygons)
-  → COUNT LINE gate (dock side ↔ truck side)
-  → zone-dwell counter (dock→truck = loaded, truck→dock = unloaded)
-  → events.csv + thumbnails + summary.json + annotated.mp4
+  → COUNT LINE gate (finite segment, dock side ↔ truck side)
+  → destination-zone confirmation (5 consecutive frames)
+  → motion guard (minimum travel from the crossing point)
+  → events.csv + thumbnails + summary.json + annotated.mp4 with tracking tails
 ```
 
-### The important rule
+### The counting rule
 
-**The counter does not count ID changes, and it does not count from polygon
-entry alone. An event is emitted only after the bag crosses the explicit count
-segment in the matching direction. Crossing the infinite extension beyond the
-segment endpoints is not sufficient. A track's first observed position seeds its
-side; it never creates a crossing by itself.
+Counting is strictly per **local tracker id**. There is no global-ID stitching,
+root identity, fragment adoption, duplicate-box merging, handover inference, or
+lost-in-transit inference. An `Event` is emitted only when the same local id:
+
+1. physically crosses the finite count segment,
+2. enters the destination zone (`truck` for `loaded`, `dock` for `unloaded`),
+3. is observed in that destination zone for `confirm_frames` consecutive
+   frames (default **5**), and
+4. has moved at least `min_cross_travel` (default `0.02`) from the point where
+   it crossed the line.
+
+A local id that has already counted and then reappears after a detection gap is
+treated as a fresh object. The tracker can revive an id for a new bag; without
+this reset, the old `emitted` history would block the new bag's legitimate
+crossing. An id still in the middle of a crossing keeps its state across a very
+short gap, so a single detection flicker does not drop the count.
 
 | Crossing | Event |
 |---|---|
 | dock side → truck side | `loaded` (+1) |
 | truck side → dock side | `unloaded` (+1) |
-| no crossing (hover, flicker, polygon entry only) | no event |
-
-Zone dwell (`min_origin_frames = 2`) is still required before a zone change is
-trusted, so a bag shaking on the line does not produce rapid double counts.
-The line gate is mandatory in `_emit()`: every event — observed, inferred or
-adopted after an ID switch — must have an observed finite-segment crossing latch.
-Tracklets for the same bag share a monotonically assigned `global_id`; after an
-event, its flow state must alternate direction before another event can count.
+| no crossing (hover, flicker, stationary bag) | no event |
+| crossing but no destination-zone entry | no event |
+| crossing + fewer than 5 destination frames | no event |
+| crossing + destination frames but no real travel | no event |
 
 `on_truck = loaded - unloaded`.
+
+A single local id may count once in each direction (loaded, then unloaded) but
+never the same direction twice.
+
+### Why the old false counts happened
+
+Two mechanisms could fabricate an event without a bag moving into the other
+zone:
+
+- **Global-ID stitching.** A new tracker id appearing near a recently lost one
+  inherited its zone and line-side state. A new id born deep in the dock could
+  therefore look like it had crossed the line and emit a false `unloaded`
+  (observed in `run_002`: loaded `track_id=25`, unloaded `track_id=40`, both
+  `global_id=9`).
+- **Box-centre jitter.** A stationary bag's detection box can grow/shrink and
+  move its centre slightly. Near the line this could latch a crossing even
+  though the bag never left the bay.
+
+The new counter fixes both. Every new local id starts with fresh line/zone
+state, so it cannot inherit a crossing. The destination confirmation and
+minimum-travel checks reject line jitter and bags that never leave the bay.
 
 ---
 
@@ -55,7 +84,8 @@ event, its flow state must alternate direction before another event can count.
   `--line X1,Y1,X2,Y2` on the CLI (normalised 0..1 coordinates).
 - The live API accepts the same override as `line: "x1,y1,x2,y2"`.
 
-The line is stored in `summary.json` under `counting_line`:
+The line is stored in `summary.json` under `counting_line`, together with the
+confirmation settings:
 
 ```json
 "counting_line": {
@@ -65,7 +95,9 @@ The line is stored in `summary.json` under `counting_line`:
   "source": "derived",
   "truck_side_sign": -1,
   "tolerance": 0.01,
-  "max_frames": 90
+  "max_frames": 90,
+  "confirm_frames": 5,
+  "min_cross_travel": 0.02
 }
 ```
 
@@ -80,179 +112,49 @@ event thumbnail, so the gate used for counting is visible for audit.
 - `cross_max_frames = 90` bounds how old a crossing latch may be. A bag carried
   a long way after crossing still counts; a stale latch from a return trip does
   not.
-- If a custom line sits *inside* a zone (so the bag settles in the destination
-  zone before reaching the line), the event is emitted at the crossing itself,
-  using the remembered settled zone change. This is why line placement does not
-  silently create undercounts.
+- A line may be drawn inside a zone. The crossing still starts the
+  confirmation window, and the event waits for `confirm_frames` destination
+  frames after the actual crossing.
+- A track's first observed position only seeds its side; birth is never a
+  crossing.
 
 ---
 
-## 3. 30-frame tracker continuity
+## 3. Tracker continuity
 
-`src/bagcount/tracker.py` was upgraded from a plain last-box IoU tracker to a
-small predictive tracker:
+`src/bagcount/tracker.py` is a small predictive IoU tracker:
 
-- `DetectorConfig.tracker_max_age` is now **30 frames** (about 1 s at 30 fps).
+- `DetectorConfig.tracker_max_age` is **30 frames** (about 1 s at 30 fps).
 - A confirmed position keeps a smoothed centre velocity.
 - Missing tracks stay pending for up to `max_age` frames and are matched by
   predicted-box IoU **or** a centre-distance gate
   (`tracker_max_center_dist = 1.0` box diagonal).
-- When detection resumes, the original ID is reused. No new bag identity is
-  created for a momentary dropout.
+- When detection resumes, the original ID is reused.
 - Pending predictions are **not** returned to the counter. Only real
   detections become observations, so a bag cannot appear to cross the line
   because of a tracker guess.
-- Counter-level ID stitching is also spatially bounded:
-  `min(stitch_max_radius, stitch_radius + stitch_speed * gap_frames)`.
-  Heading agreement no longer expands this gate; a distant bag on the other
-  side of the line cannot inherit a loaded bag's history and emit a false unload.
-  The old `stitch_heading_radius` JSON key remains accepted for compatibility
-  but no longer changes this gate.
 
 Override with `--tracker-max-age N`, `detector.tracker_max_age` in JSON, or the
-live API's `tracker_max_age` field.
-
-The counter also keeps its own stitching/history windows time-based
-(`stitch_seconds = 2.5`, `history_seconds = 3.0`), so it agrees with the
-tracker across frame rates.
+live API's `tracker_max_age` field. The counter keeps lost state only to bound
+memory (`history_seconds = 3.0`); ids are never stitched to one another.
 
 ---
 
-## 4. Problems you observed and how they were fixed
+## 4. Tracking tail
 
-### Problem A — counted, ID changed immediately, count increased again
+`annotated.mp4` (and every event thumbnail) draws a colour-coded tail behind
+each live track. The tail is the recent path of that track's box centre, so you
+can verify that a counted bag actually moved across the line and into the other
+zone.
 
-Before the fix:
-
-```text
-f9   EVENT loaded root 1
-f10  new id 2, old id 1 still live, 0.10 away
-     → new root, provisional dock history
-f13  EVENT loaded root 2   ← second count
-```
-
-Root cause: `_adopt_lost_track()` refused to adopt a track whose root was still
-live in the same frame, and the duplicate-box radius (0.06) was too small for
-the spatial jump. The newcomer became a fresh bag.
-
-Fix: `_counted_neighbour()` now allows adoption when the candidate root was
-counted within `stitch_switch_frames` and is settled in the **destination**
-zone. The newcomer inherits that root and zone, so no second event is emitted.
-A stale fragment still in the origin zone is deliberately not inherited, so
-the next bag picked up from the same spot still counts.
-
-### Problem B — lost in transition, re-identified ~2 s later, never counted
-
-Before the fix:
-
-- stitch window 16 frames (~0.53 s at 30 fps);
-- history pruned at 24 frames (~0.8 s);
-- new ID born deep in the truck gave `transit → truck`, which emits no event.
-
-Fix: time-based stitching/history, heading-aware re-matching, origin
-reconstruction, and inference decoupled from pruning. A 2 s gap (60 frames at
-30 fps) now inherits the old history and counts once. A confirmed line crossing
-also allows an inferred event if the bag vanished before destination-zone dwell
-completed, but only when the observed movement segment crossed the finite count
-segment.
-
-### Problem C — a bag was counted `unloaded` while still inside the dock box
-
-`out/bags_custom/run_6/events.csv` had this as its first event:
-
-```csv
-1,2,158367,5284.31,,unloaded,0,0.51,0.833,0,1,-1
-```
-
-The point `(0.51, 0.833)` is deep inside the dock polygon, and `on_truck` went
-to `-1`. The `debug.log` shows how it got there:
-
-```text
-f72  new 1 born at the tailgate (truck): provisional dock history
-f72  track 1 crossed count line -> loaded
-f93  track 1 crossed count line -> unloaded
-f129 new 2 adopts lost 1 (root 1, zone dock, gap 34, score 0.21)
-f129 EVENT unloaded track 2 root 1
-```
-
-Root cause: a bag that is picked up from the dock pile is briefly detected on
-the truck side of the line at the tailgate (f72). `_handover_or_new()` gives any
-track born there provisional *dock* history, so when the same bag falls back
-into the dock (f93) the existing "hand-down" heuristic reads the truck→dock
-line crossing as a genuine `unloaded` at f129. A `transit → dock` settle would
-not emit, but the provisional `zone = DOCK` plus the adopt-from-lost path did.
-
-The crucial point is that a real hand-down (a bag in the truck being lowered
-over the tailgate, first detected at the tailgate) is **observationally
-identical** to a dock bag misdetected at the tailgate and then falling back.
-No zone, heading, distance or line-crossing rule can tell them apart from the
-observations alone. In a loading scene the second reading dominates, so the
-hand-down interpretation is now **off by default**.
-
-Fix:
-
-- `CounterConfig.allow_handover_unload` (new, default `false`) gates both
-  provisional-unload paths — the observed settle and the inferred-on-loss
-  path. With it off, the bag stays provisional and is normalised to a dock bag
-  without emitting an event.
-- The provisional state is deliberately **kept** (not released early). Releasing
-  it made a bag that dips below the tailgate and comes straight back produce a
-  false `loaded` on the return trip; that regression is now covered by a test.
-- With the heuristic on, a genuine hand-down still counts exactly as before.
-- Normal unloads are unaffected: a bag first detected *inside* the truck and
-  then carried across the count line into the dock is a settled zone transition
-  and never uses the provisional hand-down path.
-
-Enable the legacy behaviour only if your scene genuinely hands bags down over
-the tailgate and detection habitually starts at the tailgate:
-
-```json
-{ "counter": { "allow_handover_unload": true } }
-```
-
-### Problem D — a loading run emitted an unload for a different track
-
-In the recorded loading run, unload events reused global IDs that had just been
-counted as loaded, but the unloads came from different tracker IDs. One
-reproducible case was a new dock-side track appearing after a short gap and a
-large position jump from a loaded truck-side track. The old heading-based
-stitching radius allowed that fragment to inherit the loaded bag's line-crossing
-history, so its dock-side observation passed the unload gate.
-
-The stitch radius is now limited to `min(stitch_max_radius, stitch_radius +
-stitch_speed * gap_frames)`, even when the candidate heading matches. Defaults
-are tighter (`0.08` initial radius, `0.02` normalized units per missing frame,
-`0.35` maximum radius). This keeps plausible dropout recovery while rejecting
-the reproduced cross-line jump.
+- Length: `detector.tail_frames` (CLI `--tail-frames`, default `30`).
+- Colour: stable per local id, cycled from a small palette.
+- A trail is reset across a detection gap or a revived id appearing elsewhere,
+  so no false motion is drawn.
 
 ---
 
-## 5. Files changed for this work
-
-| File | Change |
-|---|---|
-| `src/bagcount/config.py` | `Zones.cross_line`, 30-frame tracker defaults, line-gating knobs, `allow_handover_unload`, JSON parsing/validation. |
-| `src/bagcount/counter.py` | Finite-segment crossing classifier, crossing latches, mandatory `_emit()` gate, global bag identities and flow-state deduplication. |
-| `src/bagcount/tracker.py` | Predictive matching, centre-distance gate, 30-frame pending hold, no stale pseudo-detections. |
-| `src/bagcount/pipeline.py` | Builds the counter with real fps, draws the line, records it in `summary.json`, passes tracker settings, parses `--line`. |
-| `src/bagcount/cli.py` | `--line` and `--tracker-max-age` overrides; line gating cannot be disabled. |
-| `src/bagcount/server.py` | Live API parity (`line`, `tracker_max_age`) and line in recorded-run info. |
-| `tests/test_counter.py` | Finite-line gating, both directions, global-ID fragment deduplication and ID-switch regressions. |
-| `tests/test_tracker.py` | 30-frame ID continuity, unrelated-box separation, no stale detections. |
-| `tests/test_pipeline_window.py` | `parse_line`, CLI wiring, line in `summary.json`. |
-| `tests/test_config_line.py` | Default/config validation for line and tracker settings. |
-| `README.md`, `COMMANDS.md` | Operator documentation for the new flags and behaviour. |
-| `COUNTING_LOGIC.md` | This change note. |
-
-Earlier in the session the repo was also reorganised (`configs/`,
-`scripts/workflow/`, `scripts/utils/`, `scripts/evaluation/`, `scripts/legacy/`),
-`mise run data-train -- --data …` was added, and time-window inference
-(`--start`, `--duration`, `--end`) was implemented. Those changes are recorded
-in `COMMANDS.md` and `README.md`.
-
----
-
-## 6. Config knobs
+## 5. Config knobs
 
 ```json
 {
@@ -261,72 +163,82 @@ in `COMMANDS.md` and `README.md`.
   },
   "detector": {
     "tracker_max_age": 30,
-    "tracker_max_center_dist": 1.0
+    "tracker_max_center_dist": 1.0,
+    "tail_frames": 30
   },
   "counter": {
     "require_line_crossing": true,
     "cross_line_tolerance": 0.01,
     "cross_max_frames": 90,
-    "allow_handover_unload": false,
-    "stitch_radius": 0.08,
-    "stitch_speed": 0.02,
-    "stitch_max_radius": 0.35,
-    "stitch_seconds": 2.5,
-    "history_seconds": 3.0,
-    "stitch_switch_radius": 0.15
+    "min_origin_frames": 2,
+    "confirm_frames": 5,
+    "min_cross_travel": 0.02,
+    "max_lost_frames": 24,
+    "history_seconds": 3.0
   }
 }
 ```
+
+Legacy counter keys from the old stitching/handover implementation
+(`stitch_*`, `dedup_frames`, `allow_handover_unload`, `revive_gap_frames`,
+`infer_lost_in_transit`, ...) are ignored with a warning when an old JSON
+config is loaded.
 
 | Symptom | Knob to adjust |
 |---|---|
 | Counts fire before the bag reaches the expected spot | move `cross_line` toward the truck |
 | Bag crosses but is not counted | move `cross_line` toward the dock, or raise `cross_max_frames` |
 | Line jitter causes flip-flops | raise `cross_line_tolerance` |
+| A slow bag is missed | lower `min_cross_travel` or `confirm_frames` |
+| A bag hovering at the line still counts | raise `min_cross_travel` or `confirm_frames` |
 | ID changes after a 30-frame dropout | raise `tracker_max_age` / `tracker_max_center_dist` |
-| Unrelated bags merged after a gap | lower `stitch_speed` / `stitch_max_radius` |
-| A count before an observed finite-segment crossing | line gating is mandatory; check tracker continuity and line placement |
-| Genuine hand-downs at the tailgate are missed | set `counter.allow_handover_unload: true` |
+| Tail too short/long | change `detector.tail_frames` |
 
 ---
 
-## 7. Verification
+## 6. Verification
 
 ```
 .venv/bin/python -m pytest -q
-124 passed
+104 passed
 ```
 
-Regression results:
+Regression coverage:
 
-- ID switch right after a count: `loaded = 1`, second ID inherits root.
-- Lost in transition, re-ID 60 frames later: `loaded = 1`.
-- Zone-only settle with a custom deep line: no event until the line is crossed.
-- Same line, both directions: one `loaded`, one `unloaded`.
-- 30-frame detector dropout: original ID reused; unrelated far box is not.
-- A tailgate-born track does not get a synthetic count-line crossing.
-- Two track IDs sharing one global bag ID cannot count the same direction twice.
-- Crossing the infinite line extension beyond an endpoint does not count.
+- dock→truck counts once as `loaded`; truck→dock counts once as `unloaded`;
+- a stationary bag in the bay or on the truck never counts;
+- a crossing without destination-zone entry does not count;
+- fewer than `confirm_frames` destination frames do not count;
+- a crossing with less than `min_cross_travel` movement does not count;
+- a new local id after a load cannot inherit history and emit a false unload
+  (`run_002` regression);
+- a new id born on the truck side after a lost dock track is not counted;
+- a line inside a zone waits for confirmation after the real crossing;
+- crossing the infinite line extension beyond an endpoint does not count;
+- an end-to-end moving bag still produces one `loaded` event;
+- the tracking-tail renderer draws the recent path.
 
 In `out/.../debug.log` look for:
 
 ```text
-f… new X adopts lost Y (root Z, zone truck, …, counted-switch)
-f… track T crossed count line -> loaded
-f… EVENT loaded track T root Z inferred=False
-f… BLOCK loaded track T root Z (no line crossing)   ← correctly suppressed
+f… track T crossed count line -> loaded (origin_ok=True)
+f… EVENT loaded track T
+f… BLOCK loaded track T (no trusted origin)
+f… BLOCK loaded track T (moved 0.01 < 0.02 from crossing)
 ```
 
 ---
 
-## 8. Known limitations
+## 7. Known limitations
 
-- `max_lost_frames` (when an inferred event first fires) is still frame-based;
-  stitching/history are time-based. A mixed-frame-rate config may need tuning.
 - Zone polygons and the default line are camera-specific. Reframing requires a
   new `--line` / `zones.cross_line`.
 - A windowed run starts with fresh tracker/counter state. A bag already across
-  the line at `--start` has no origin side and is not counted.
+  the line at `--start` has no observed crossing and is not counted.
+- Because counting is per local id, a detector dropout that changes the id can
+  split one physical bag into two fragments. The second fragment starts fresh
+  and normally cannot count without its own crossing; that trades a possible
+  undercount for the elimination of false counts.
 - The predictive matcher has no appearance model. Two nearly identical bags
-  crossing each other during a long dropout can still be swapped; the counter's
-  root de-duplication limits this to at most one event per bag.
+  crossing each other during a long dropout can still be swapped, but each
+  local id must independently satisfy the crossing + confirmation gate.

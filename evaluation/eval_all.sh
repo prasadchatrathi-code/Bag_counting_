@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the counter on every hand-counted window and score it.
-# Usage: scripts/evaluation/eval_all.sh [weights] [out_tag] [extra cli args...]
+# Usage: evaluation/eval_all.sh [weights] [out_tag] [extra cli args...]
 set -euo pipefail
 if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   sed -n '2,3p' "$0"

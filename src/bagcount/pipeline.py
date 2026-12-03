@@ -237,10 +237,13 @@ class Pipeline:
         self.source_fps = source_fps
 
         d = cfg.detector
-        self.onnx = _use_onnx(d.weights, d.backend)
         if model is not None:
+            # Custom detector adapters (e.g. RF-DETR) bring their own weights;
+            # YOLO/ONNX backend resolution does not apply to them.
+            self.onnx = False
             self.model = model
         else:
+            self.onnx = _use_onnx(d.weights, d.backend)
             resolved = resolve_onnx_path(d.weights) if self.onnx else d.weights
             self.model = YoloDetector(resolved, d.device, d.resolution)
         names = self.model.class_names
@@ -253,8 +256,28 @@ class Pipeline:
             raise RuntimeError(f"class {d.bag_class!r} not found in {d.weights}: {names}")
         self.tracker = IoUTracker(match_iou=d.iou, max_age=d.tracker_max_age,
                                   max_center_dist=d.tracker_max_center_dist)
+        # Recent centre points per local track id, drawn as a motion trail.
+        self._tails: dict[int, deque[tuple[int, int]]] = {}
+        self._tail_last: dict[int, int] = {}
 
     # -- drawing helpers ---------------------------------------------------
+    def _draw_tails(self, frame: np.ndarray) -> None:
+        """Draw each track's recent centre path so its motion is auditable."""
+        if not getattr(self, "_tails", None):
+            return
+        palette = ((255, 0, 255), (0, 255, 255), (255, 255, 0),
+                   (0, 165, 255), (0, 128, 255), (255, 128, 0))
+        for tid, points in self._tails.items():
+            if len(points) < 2:
+                continue
+            colour = palette[tid % len(palette)]
+            pts = list(points)
+            for older, newer in zip(pts, pts[1:]):
+                cv2.line(frame, older, newer, colour, 2, cv2.LINE_AA)
+            cv2.circle(frame, pts[-1], 4, colour, -1, cv2.LINE_AA)
+            cv2.putText(frame, f"id {tid}", (pts[-1][0] + 5, pts[-1][1] - 5),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, colour, 1, cv2.LINE_AA)
+
     def _draw_zones(self, frame: np.ndarray) -> None:
         H, W = frame.shape[:2]
         for poly, col in ((self.cfg.zones.truck, (255, 160, 0)), (self.cfg.zones.dock, (0, 200, 255))):
@@ -386,12 +409,14 @@ class Pipeline:
         limit_frames = min(max_frames, window_frames) if max_frames and window_frames else (max_frames or window_frames)
         remaining = max(0, total_frames - start_frame) if total_frames else 0
         progress_total = min(limit_frames, remaining) if limit_frames and remaining else (limit_frames or remaining)
-        # The counter's stitching/history windows are time-based; give it the
-        # source fps now that the capture has reported it.
+        # The counter's history window is time-based; give it the source fps
+        # now that the capture has reported it.
         self.counter = TransitionCounter(self.cfg.zones, self.cfg.counter, fps=fps)
+        self._tails = {}
+        self._tail_last = {}
         events_path = self.out / "events.csv"
-        # Recent annotated frames so an inferred event (raised when a track is
-        # pruned) can still be illustrated with the frame it was last seen in.
+        # Recent annotated frames so an event can be illustrated with the frame
+        # it was confirmed on even if it arrives a moment later.
         recent: deque[tuple[int, np.ndarray]] = deque(maxlen=self.counter.history_gap + 4)
         writer = None
         ef = None
@@ -418,7 +443,7 @@ class Pipeline:
                 writer = _open_writer(self.out / "annotated.mp4", fps, (W, H))
             ef = events_path.open("w", newline="")
             ew = csv.writer(ef)
-            ew.writerow(["idx", "track_id", "global_id", "frame", "time_s", "clock", "direction", "inferred", "x", "y", "loaded", "unloaded", "on_truck"])
+            ew.writerow(["idx", "track_id", "frame", "time_s", "clock", "direction", "x", "y", "loaded", "unloaded", "on_truck"])
             tf = (self.out / "frame_times.csv").open("w", newline="")
             tw = csv.writer(tf)
             tw.writerow(["frame", "inference_ms", "processing_ms"])
@@ -447,6 +472,22 @@ class Pipeline:
 
                 tracks = self.tracker.update(boxes_px)
                 track_observations += len(tracks)
+                tail_len = max(2, int(d.tail_frames))
+                for tid, (x1, y1, x2, y2) in tracks.items():
+                    centre = (int((x1 + x2) * 0.5), int((y1 + y2) * 0.5))
+                    trail = self._tails.get(tid)
+                    # Do not join a trail across a detection gap (or a revived
+                    # id appearing somewhere new): that would invent motion.
+                    if trail is None or fi - self._tail_last.get(tid, -999) > 1:
+                        trail = deque(maxlen=tail_len)
+                        self._tails[tid] = trail
+                    trail.append(centre)
+                    self._tail_last[tid] = fi
+                if fi % 100 == 0:
+                    cutoff = fi - tail_len * 2
+                    for tid in [t for t, last in self._tail_last.items() if last < cutoff]:
+                        self._tails.pop(tid, None)
+                        self._tail_last.pop(tid, None)
                 obs: dict[int, tuple[float, float]] = {}
                 obs_boxes: dict[int, tuple[float, float, float, float]] = {}
                 for tid, (x1, y1, x2, y2) in tracks.items():
@@ -455,24 +496,38 @@ class Pipeline:
                 new_events = self.counter.update(fi, obs, obs_boxes)
 
                 annotated = frame.copy()
+                # Segmentation adapters can expose masks alongside boxes. The
+                # ordinary detector has no masks, so both paths share this loop.
+                masks = getattr(detections, "masks", ()) if detections is not None else ()
+                if masks:
+                    overlay = annotated.copy()
+                    classes = np.asarray(detections.class_id)
+                    for mask, cls in zip(masks, classes):
+                        if int(cls) != self.bag_cls:
+                            continue
+                        if mask.shape[:2] != (H, W):
+                            mask = cv2.resize(mask.astype(np.uint8), (W, H),
+                                              interpolation=cv2.INTER_NEAREST).astype(bool)
+                        overlay[mask] = (0, 220, 255)
+                    annotated = cv2.addWeighted(overlay, 0.30, annotated, 0.70, 0)
+                self._draw_zones(annotated)
+                self._draw_count_line(annotated)
+                self._draw_tails(annotated)
                 for tid, (x1, y1, x2, y2) in tracks.items():
                     p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
                     cv2.rectangle(annotated, p1, p2, (0, 255, 0), 2)
-                    global_id = self.counter.tracks[tid].root
-                    cv2.putText(annotated, f"bag {tid} / global {global_id}",
+                    cv2.putText(annotated, f"bag {tid}",
                                 (p1[0], max(14, p1[1] - 4)),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
-                self._draw_zones(annotated)
-                self._draw_count_line(annotated)
                 self._draw_hud(annotated, t)
                 recent.append((fi, annotated))
                 for ev in new_events:
                     idx = len(self.counter.events) - len(new_events) + new_events.index(ev) + 1
                     et = (start_frame + ev.frame_idx) / fps
-                    row = dict(idx=idx, track_id=ev.track_id, global_id=ev.global_id,
+                    row = dict(idx=idx, track_id=ev.track_id,
                                frame=start_frame + ev.frame_idx,
                                time_s=round(et, 2),
-                               clock=self._clock(et), direction=ev.direction.value, inferred=int(ev.inferred),
+                               clock=self._clock(et), direction=ev.direction.value,
                                x=round(ev.xy[0], 3), y=round(ev.xy[1], 3), loaded=self.counter.loaded,
                                unloaded=self.counter.unloaded, on_truck=self.counter.on_truck)
                     ew.writerow(list(row.values()))
@@ -482,11 +537,7 @@ class Pipeline:
                     cx, cy = int(ev.xy[0] * W), int(ev.xy[1] * H)
                     col = (0, 255, 0) if ev.direction is Direction.LOADED else (0, 0, 255)
                     cv2.circle(thumb, (cx, cy), 28, col, 3)
-                    if ev.inferred:
-                        cv2.putText(thumb, "INFERRED (lost in transit)", (cx - 120, cy + 56),
-                                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, col, 2)
-                    tag = "inferred_" if ev.inferred else ""
-                    thumb_path = self.out / "events" / f"{idx:04d}_{tag}{ev.direction.value}_{et:07.1f}s.jpg"
+                    thumb_path = self.out / "events" / f"{idx:04d}_{ev.direction.value}_{et:07.1f}s.jpg"
                     cv2.imwrite(str(thumb_path), thumb, [cv2.IMWRITE_JPEG_QUALITY, 85])
                     if self.on_event is not None:
                         self.on_event({**row, "thumb": thumb_path.name})
@@ -555,6 +606,8 @@ class Pipeline:
                     "truck_side_sign": self.counter.zc.truck_side,
                     "tolerance": self.cfg.counter.cross_line_tolerance,
                     "max_frames": self.cfg.counter.cross_max_frames,
+                    "confirm_frames": self.cfg.counter.confirm_frames,
+                    "min_cross_travel": self.cfg.counter.min_cross_travel,
                 },
                 "window": {"start_frame": start_frame, "end_frame": start_frame + fi,
                            "source_relative_times": True},

@@ -1,6 +1,6 @@
 """Render contact sheets of labelled frames to eyeball label quality.
 
-Usage: python scripts/legacy/review_labels.py datasets/bags train out/review --per-sheet 12 --max-sheets 6
+Usage: python data_prep/review_labels.py datasets/bags train out/review --per-sheet 12 --max-sheets 6
 """
 import argparse
 from pathlib import Path

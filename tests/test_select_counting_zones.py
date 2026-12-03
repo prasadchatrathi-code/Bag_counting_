@@ -3,9 +3,9 @@ import json
 import numpy as np
 import pytest
 
+from bagcount import zone_select as select_counting_zones
 from bagcount.config import Config
-from scripts.utils import select_counting_zones
-from scripts.utils.select_counting_zones import (
+from bagcount.zone_select import (
     display_dimensions,
     make_zones_config,
     map_display_point,

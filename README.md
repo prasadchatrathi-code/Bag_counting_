@@ -14,26 +14,24 @@ timestamp and an annotated thumbnail for audit.
    one track id even after a 30-frame detection gap (`src/bagcount/tracker.py`).
 3. **Count** on an explicit line across the transition band. The scene has two
    polygons plus a count line (`src/bagcount/config.py`); the yellow line is drawn
-   on every annotated frame. A bag track that settles on the dock and then crosses
-   the    finite count segment into the truck is one *loaded* event; crossing it back
-   into the dock is one *unloaded* event. Zone dwell still gives hysteresis, and
-   a track born on the far side is never treated as a crossing. Every bag gets a
-   stable global ID shared by its track fragments. Three rules in `counter.py` make this robust to tracker
-   fragmentation (all tunable in `CounterConfig`, all unit-tested):
-   - *Stitching*: a new track id born near a track lost a few frames earlier inherits
-     its zone history (ID switch after a detection gap).
-   - *Duplicate boxes*: a new id next to a live track copies that track, and fragments
-     of one bag share a root id so the bag counts once.
-   - *Lost in transit*: a track can be inferred as arriving only after that same
-     global identity was observed crossing the finite count segment.
-   - *No ambiguous hand-down*: a bag first seen at the tailgate on the truck side
-     that falls back into the dock is not counted as unloaded — it looks exactly
-     like a dock pickup that was briefly misdetected at the tailgate. Genuine
-     unloads from inside the truck still count. Scene-specific opt-in:
-     `counter.allow_handover_unload: true` (see `COUNTING_LOGIC.md`).
+   on every annotated frame. Counting is strictly per **local tracker id** — there
+   is no global-ID stitching between ID changes. An event requires all of:
+   - the finite count segment is actually crossed (dock→truck = *loaded*,
+     truck→dock = *unloaded*),
+   - the same local id enters the destination zone,
+   - it stays there for `confirm_frames` consecutive frames (default **5**), and
+   - it travels at least `min_cross_travel` (default `0.02`) from the crossing
+     point.
+   A bag sitting in the bay (or on the truck) without moving therefore never
+   counts, even if its detection box jitters around the line. A new id always
+   starts with fresh line/zone state, so it cannot inherit an earlier bag's
+   crossing and fabricate an event. All rules are tunable in `CounterConfig`
+   and unit-tested.
 4. **Log** `events.csv`, `summary.json`, one JPEG per event in `events/`,
-   optionally `annotated.mp4`, and with `--debug` a `debug.log` of adoptions and
-   suppressed events.
+   optionally `annotated.mp4`, and with `--debug` a `debug.log` of crossings and
+   suppressed events. Annotated output draws a colour-coded **tracking tail**
+   behind every live track (`detector.tail_frames`, default `30`) so its motion
+   can be verified visually.
 
 ## The three loading phases
 
@@ -60,34 +58,25 @@ one self-labelling round):
 | early clip, 11:40:00–11:42:00 | hand-up | 9 loaded | 8 loaded | 1.00 | 0.89 |
 | last clip, 15:05:21–15:08:21 | stack-top, bags taken back off | 2 loaded, 7 unloaded | 1 loaded, 4 unloaded | 1.00 | 0.56 |
 
-No window produces a false event. The last three minutes of the recording are
-the only place bags come *off* the truck: the worker on top lifts bags from the
-top layer and lowers them to carriers on the dock. See "stack-top" below.
+The last three minutes of the recording are the only place bags come *off* the
+truck: the worker on top lifts bags from the top layer and lowers them to
+carriers on the dock. See "stack-top" below.
 
-The hand-up phase went from 1/9 with `bags_v3` to 8/9. Half of that came from
-the detector (OWLv2 labels made it see bags on carriers' heads) and half from
-counter rules found by tracing the misses frame by frame:
+Those numbers were measured with an earlier fragment-stitching counter. The
+current counter is deliberately stricter and simpler:
 
-- **Handover.** When a bag is lifted off the pile, the pile's track usually
-  stays on the next bag beneath and the lifted bag's own track starts inside the
-  truck zone at the tailgate. A track born in the transit band or within
-  `handover_edge_dist` of the tailgate gets provisional dock history and is
-  counted only if its observed movement crosses the finite count segment in the
-  loading direction and satisfies the handover travel check. A track born on
-  the truck side does not produce a synthetic crossing.
-- **Carrier boxes.** The detector sometimes boxes bag + carrier as a second
-  "bag" with the same top edge and width as the tight bag box. Such pairs share
-  one root, checked every frame, so they count once.
-- **Stale fragments.** A lost duplicate is never inherited while its bag is
-  still tracked by another fragment or has already been counted, and an id the
-  tracker revives on the next bag at the pickup spot starts fresh. Without
-  these, the second of two bags picked from the same spot a few seconds apart
-  was dropped as a repeat.
-- **Reverse handover (unloading).** A track born inside the truck zone at the
-  tailgate keeps its origin open: if it travels `handover_min_travel` into the
-  dock and stays there (`handover_unload_frames`, or is lost there) it was
-  handed *down* and may count as unloaded only after an observed crossing of
-  the finite count segment in that direction.
+- **Local IDs only.** A tracker ID change always starts fresh. There is no
+  global-ID stitching, so a new fragment cannot inherit an earlier bag's
+  crossing and create a false event.
+- **No stationary counts.** A bag must cross the finite line, enter the
+  destination zone, stay there for `confirm_frames = 5`, and travel at least
+  `min_cross_travel` from the crossing point. A bag sitting in the bay or on
+  the bed does not count, even if its box jitters.
+- **Line plus destination.** Crossing the line is necessary but not sufficient;
+  the destination zone entry and confirmation are part of the same gate.
+
+Re-run `mise run eval` against the same truth files after changing the zones or
+count line, because those are camera-specific.
 
 **Stack-top phase (last 10 minutes).** With the stack a full layer above the
 side walls, bags are detected on carriers' heads but vanish against the white
@@ -107,6 +96,46 @@ not shared.
 
 The pipeline reads frames sequentially from any OpenCV source, so the same code
 path will serve the eventual live RTSP deployment.
+
+## Segmentation inference
+
+For scenes where bag outlines help separate touching objects, `count-seg`
+accepts an Ultralytics YOLO segmentation `.pt` checkpoint or an RF-DETR `.pth`
+checkpoint (segmentation or detection; auto-detected, override with
+`--backend yolo|rfdetr`). Mask extents (or box extents for detection
+checkpoints) become the detections passed to the
+existing IoU tracker and `TransitionCounter`, so zones, count-line gating,
+local-ID counting, event logs, and summary outputs follow the same rules as the
+box detector. Annotated frames show the predicted masks as a translucent
+overlay and a tracking tail behind each live id.
+
+```sh
+# Count a video with a trained YOLO segmentation checkpoint
+mise run count-seg -- "$VIDEO" --weights models/bags-seg.pt \
+  --out out/seg --device cpu --video
+
+# Reuse custom scene zones/counter settings and process a source-relative window
+mise run count-seg -- "$VIDEO" --weights models/bags-seg.pt \
+  --config configs/config_strict.json --out out/seg \
+  --start 2m --duration 2m --conf 0.25
+
+# RF-DETR segmentation checkpoint (.pth), window ending at an absolute time
+mise run count-seg -- "$VIDEO" --weights seg_model/checkpoint_best_total.pth \
+  --config configs/config_strict.json --out out/seg \
+  --start 16m --end 33m --conf 0.40 --device cpu --video
+```
+
+For plain per-frame RF-DETR inference (masks, annotated video, CSV, no counting),
+use `mise run rfdetr-infer -- "$VIDEO" --weights checkpoint_best_total.pth
+--start 16m --end 33m --conf 0.40`.
+
+Each invocation creates the next `run_NNN` subdirectory under `--out` (for
+example, `out/seg/run_001`, then `out/seg/run_002`) so previous results remain
+available.
+
+The checkpoint must be a segmentation model that returns masks. Outputs use
+the standard `events.csv`, `events/`, `summary.json`, and `frame_times.csv`
+artifacts; `--video` adds `annotated.mp4`.
 
 ## Setup
 
@@ -136,8 +165,8 @@ and source paths supplied to the server are resolved from the repository root,
 so starting it from another working directory uses the same assets.
 
 The `data-*` workflow is a separate training path. The older `label`, `review`,
-`train`, and related commands under `scripts/legacy/` remain available for
-two-class datasets; they are not an alternate runtime counter.
+`train`, and related commands under `data_prep/` and `training/` remain
+available for two-class datasets; they are not an alternate runtime counter.
 
 ```sh
 VIDEO=assets/bags-loading-clip-5min.mp4
@@ -186,10 +215,13 @@ The count line is derived automatically halfway between the truck tailgate and
 the dock edge, and is recorded in `summary.json` (`counting_line`). Override it
 with `--line X1,Y1,X2,Y2` using normalised 0..1 coordinates when the camera view
 changes. `--tracker-max-age FRAMES` (default `30`) controls how long a missing
-bag keeps its ID. Line gating is mandatory; zone-only counting is not available.
-The tracker setting and line override are also available in the live API and
-JSON configs. Event rows include both the current tracker ID and the stable
-`global_id` shared by all fragments of that bag.
+bag keeps its ID. `--confirm-frames N` (default `5`) and
+`--min-cross-travel DIST` (default `0.02`) control the destination confirmation
+and motion guard; `--tail-frames N` (default `30`) sets the tracking-tail length.
+Line gating is mandatory; zone-only counting is not available. The tracker and
+counter settings plus the line override are also available in the live API and
+JSON configs. Event rows contain the local `track_id` only — there is no
+`global_id` column any more.
 
 ```sh
 # Full video with the default checkpoint
@@ -213,6 +245,18 @@ mise run count -- assets/bags-loading-clip-6min.mp4 --out out/window_2to4 \
 # Use an explicit count line for a reframed camera
 mise run count -- assets/bags-loading-clip-5min.mp4 --out out/custom_line \
   --line 0.28,0.68,0.78,0.68 --tracker-max-age 30 --video --debug
+```
+
+For plain YOLO inference (no zones, tracker or counting), `mise run yolo-infer`
+creates a new output folder automatically from the source name and the
+start/end times (for example, `out/yolo_inference/clip_s01h28m00s_e01h29m28s`),
+adding `_run2`, `_run3`, ... when the same window is repeated. A YOLO-seg
+checkpoint writes colour-coded `masks/` PNGs, a `preview.jpg` of the real frame
+with mask overlays, and an `annotated.mp4`:
+
+```sh
+mise run yolo-infer -- video.mp4 --weights best-seg.pt \
+  --start 2m --end 4m --conf 0.35 --device cpu
 ```
 
 Ctrl+C (`SIGINT`) or `SIGTERM` stops after the current frame: the capture,
@@ -259,8 +303,9 @@ recorded runs and live counting only.
 - `src/bagcount/evaluate.py` match predicted events against hand-counted truth
 - `configs/`                augmentation, clip-clock and tracker configs
 - `data/truth/`             hand-counted windows; `configs/clips.json` camera clock per clip
-- `scripts/workflow/`       bag-only preparation, review, split, augment and train CLI
-- `scripts/utils/`          clip extraction, sheets, ONNX export, setup verification
-- `scripts/evaluation/`     multi-clip counter evaluation
-- `scripts/legacy/`         earlier two-class (person + bag) labelling and training tools
+- `data_prep/`              sampling, Grounding DINO / SAM 3 labelling, review, dataset builds and the `data-*` workflow CLI
+- `training/`               standalone YOLO11 fine-tuning and ONNX export
+- `inference/`              YOLO11 / RF-DETR counting and plain inference entry points
+- `utils/`                  clip extraction and setup verification
+- `evaluation/`             multi-clip counter evaluation
 - `assets/`                 source video and screenshots (video is git-ignored)

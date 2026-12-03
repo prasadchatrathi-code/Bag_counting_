@@ -1,0 +1,2 @@
+
+ mise run count-seg -- "/home/prasad-ganesh-bhakre/Downloads/bag_live_27.mp4"   --weights "exports/rfdetr_seg_nano/rfdetr_seg_nano.onnx"   --config "/home/prasad-ganesh-bhakre/bhanu/projects/Bag_counting/bag-counting/ai_infereences/rfdeter_seg_count/zones.json"   --out "/home/prasad-ganesh-bhakre/bhanu/projects/Bag_counting/bag-counting/ai_infereences/rfdeter_seg_count"   --start 33m46 --end 34m47   --conf 0.30 --device cpu --video   --confirm-frames 3 --min-cross-travel 0.02 --tail-frames 50
