@@ -253,14 +253,19 @@ Copy only the small repo metadata to the other machine (USB, `scp`, `rsync`),
 **excluding the big folders**:
 
 ```bash
-# on the original machine — copy everything EXCEPT the data and cache
+# on the original machine — copy everything EXCEPT the data and cache,
+# but KEEP the .dvc pointer files (they live inside detection/ and seg/)
 rsync -av \
-  --exclude '.dvc/cache' \
-  --exclude 'detection/' \
-  --exclude 'seg/' \
+  --exclude '.dvc/cache/' \
+  --exclude 'detection/v1/bag_data_set_v2/' \
+  --exclude 'detection/live_v1_/bag_live_v1/' \
+  --exclude 'seg/BAG_DS_SEG_SHOULDER_V1/' \
   /home/prasad-ganesh-bhakre/bhanu/projects/Bag_counting/bag-counting/dataset/dvc_datasets/ \
   user@other-machine:/path/to/dvc_datasets/
 ```
+
+> Do **not** exclude the whole `detection/` or `seg/` folders — the `.dvc` pointer
+> files are inside them. Exclude only the three tracked data directories.
 
 Then on the other machine:
 
