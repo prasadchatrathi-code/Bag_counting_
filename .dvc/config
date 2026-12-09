@@ -1,6 +1,8 @@
 [core]
     autostage = true
-    remote = gdrive
-['remote "gdrive"']
-    url = gdrive://1OJ5gLHsnjipS-ZRP98yREgkoaz-3o-pa
-    gdrive_acknowledge_abuse = true
+    remote = hf-bucket
+['remote "hf-bucket"']
+    url = s3://bag_counting_dvc/dvc-store
+    endpointurl = https://prasad-vision.s3.hf.co
+    region = us-east-1
+    profile = hf-dvc

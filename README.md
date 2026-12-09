@@ -17,7 +17,7 @@ Project root:
 | Segmentation shoulder v1 | `seg/BAG_DS_SEG_SHOULDER_V1` | `seg/BAG_DS_SEG_SHOULDER_V1.dvc` |
 
 `git` stores only the small `.dvc` files and `.gitignore` entries. The actual image/label
-files live in `.dvc/cache` locally and in the DVC remote (Google Drive).
+files live in `.dvc/cache` locally and in the DVC remote (a Hugging Face Storage Bucket).
 
 ## How it works
 
@@ -25,12 +25,12 @@ files live in `.dvc/cache` locally and in the DVC remote (Google Drive).
 dataset files  --dvc add-->  .dvc pointer (tracked by git)
                      |
                      +---->  .dvc/cache (local content)
-                     +---->  dvc push -> remote (Google Drive)
+                     +---->  dvc push -> remote (Hugging Face bucket)
 ```
 
 - `dvc add <path>` hashes the data, stores content in the cache, and writes/updates `<path>.dvc`.
 - `git commit` versions the pointer.
-- `dvc push` uploads cached content to Google Drive.
+- `dvc push` uploads cached content to the Hugging Face Storage Bucket.
 - `dvc pull` downloads the content matching the current git commit.
 
 ## Daily workflow
@@ -75,36 +75,68 @@ git checkout <commit> -- seg/BAG_DS_SEG_SHOULDER_V1.dvc
 dvc checkout
 ```
 
-## Google Drive remote
+## Hugging Face remote
 
-The remote is already configured as the default:
+The remote is a Hugging Face **Storage Bucket** accessed through its S3-compatible
+gateway. It is already configured as the default:
 
 ```
-gdrive://1OJ5gLHsnjipS-ZRP98yREgkoaz-3o-pa
+s3://bag_counting_dvc/dvc-store
+endpointurl = https://prasad-vision.s3.hf.co
+region      = us-east-1
+profile     = hf-dvc
 ```
 
-`gdrive_acknowledge_abuse` is enabled because the uploaded files are large datasets.
-
-Authentication is still required before the first `dvc push`. Choose one:
-
-- OAuth (opens a browser on first `dvc push`):
-
-  ```bash
-  dvc remote modify gdrive gdrive_use_service_account false
-  ```
-
-- Service account (works on a headless machine):
-
-  ```bash
-  dvc remote modify gdrive gdrive_use_service_account true
-  dvc remote modify gdrive gdrive_service_account_json_file_path /path/to/service-account.json
-  ```
-
-Then upload the first snapshot:
+The committed `.dvc/config` contains only these non-secret settings. The S3 access key
+and secret are in `.dvc/config.local` (git-ignored via `.dvc/.gitignore`):
 
 ```bash
-dvc push
+dvc remote modify --local hf-bucket access_key_id <HFAK...>
+dvc remote modify --local hf-bucket secret_access_key <secret>
 ```
+
+The `hf-dvc` AWS profile in `~/.aws/config` enables path-style addressing (required by
+the HF gateway) and disables the CRC32/aws-chunked checksums the gateway rejects:
+
+```ini
+[profile hf-dvc]
+request_checksum_calculation = when_required
+response_checksum_validation = when_required
+s3 =
+    addressing_style = path
+```
+
+Useful commands:
+
+```bash
+dvc push                 # upload cached content to the HF bucket
+dvc pull                 # download content for the current commit
+dvc status --cloud       # compare local cache with the bucket
+dvc remote list
+```
+
+### Recreating the remote on another machine
+
+1. Install S3 support: `uv tool install "dvc[s3]"` (or `pip install "dvc[s3]"`).
+2. Recreate the `hf-dvc` profile in `~/.aws/config` as above.
+3. Add the remote and its non-secret settings (these also come from `.dvc/config`
+   after cloning the repo):
+
+   ```bash
+   dvc remote add -d hf-bucket s3://bag_counting_dvc/dvc-store
+   dvc remote modify hf-bucket endpointurl https://prasad-vision.s3.hf.co
+   dvc remote modify hf-bucket region us-east-1
+   dvc remote modify hf-bucket profile hf-dvc
+   ```
+
+4. Add credentials locally (never commit them):
+
+   ```bash
+   dvc remote modify --local hf-bucket access_key_id <HFAK...>
+   dvc remote modify --local hf-bucket secret_access_key <secret>
+   ```
+
+5. Download the data: `dvc pull`.
 
 ## Notes
 
