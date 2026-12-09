@@ -62,10 +62,25 @@ dvc push
 Restore the data for the current git commit on another machine / after a clone:
 
 ```bash
-git clone <repo-url> dvc_datasets
+git clone -b dvc_files https://github.com/prasadchatrathi-code/Bag_counting_.git dvc_datasets
 cd dvc_datasets
 dvc pull
 ```
+
+Simplest **pull-only** method (no S3 keys, no `~/.aws/config`):
+
+```bash
+git clone -b dvc_files https://github.com/prasadchatrathi-code/Bag_counting_.git dvc_datasets
+cd dvc_datasets
+hf auth login
+mkdir -p .dvc/cache
+hf buckets sync hf://buckets/prasad-vision/bag_counting_dvc/dvc-store .dvc/cache
+dvc checkout
+dvc status
+```
+
+Full details: `DVC_HF_GUIDE.md` section 2.8. This method downloads data only; pushing
+new data from that device still requires the S3 setup below.
 
 Restore an older version of a dataset:
 
@@ -144,9 +159,10 @@ dvc remote list
 - Keep at least as much free disk space as the tracked data when updating datasets.
 - If a label tool reports "read-only file", the cache type is linked; this project uses the
   default `copy` mode, so workspace files stay editable.
-- This folder is its own git repository. To share the pointers, add a git remote:
+- This folder is its own git repository. Pointers are published on GitHub:
+  - Repo: `https://github.com/prasadchatrathi-code/Bag_counting_`
+  - Branch: `dvc_files`
 
   ```bash
-  git remote add origin <git-repo-url>
-  git push -u origin master
+  git push origin dvc_files
   ```

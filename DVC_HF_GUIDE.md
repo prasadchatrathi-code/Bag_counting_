@@ -227,9 +227,13 @@ dvc status                            # confirm workspace matches pointers
 ### 2.7 Download on another machine WITHOUT the original local machine
 
 **Yes, this works.** The original machine and its `.dvc/cache` are not needed.
-The HF bucket is the authoritative copy; `dvc pull` downloads directly from it.
+The HF bucket is the authoritative copy.
 
-**What the target machine needs:**
+> **Want the simplest pull-only method?** See **[2.8 Simple pull on another device (no S3 keys)](#28-simple-pull-on-another-device-no-s3-keys)**.
+> It uses `hf auth login` + `hf buckets sync` and does not require `~/.aws/config` or S3 credentials.
+> Use the S3/DVC method below when you also need to **push** new data from that device.
+
+**What the target machine needs (S3/DVC method):**
 
 1. The **git repo / `.dvc` pointer files** (they are tiny — the data is not in git).
 2. The **S3 credentials** for the bucket.
@@ -311,6 +315,108 @@ Generate a **Read** token at <https://huggingface.co/settings/tokens>, open its
 dropdown → **Generate S3 credentials**, and give that person the read-only
 `HFAK...` key + secret. Do **not** share your Write credentials. They then follow
 the same steps (`git clone` + `~/.aws/config` + `dvc pull`).
+
+### 2.8 Simple pull on another device (no S3 keys)
+
+This is the easiest way to **download** the data on another machine. It uses the
+Hugging Face CLI to copy the bucket's DVC cache into your local `.dvc/cache`, then
+uses DVC to check out the files into the workspace.
+
+**Why this is simpler:** no S3 access key/secret, no `~/.aws/config`, no `dvc[s3]`
+remote credentials. You just log in with your normal Hugging Face account.
+
+**Limitations:**
+- **Pull/download only.** To push new/changed data from that device, use the S3/DVC
+  setup in sections 2.2 and 2.7.
+- You must have access to the private bucket (logged in as the bucket owner, or as a
+  user who has access).
+
+#### Step 1 — Install tools
+
+```bash
+# DVC (for checkout/status; S3 extra not required for this method)
+uv tool install dvc
+# or: pip install dvc
+
+# Hugging Face CLI (provides `hf`)
+uv tool install "huggingface_hub[cli]"
+# or: pip install "huggingface_hub[cli]"
+
+dvc version
+hf version
+```
+
+#### Step 2 — Clone the pointer repo
+
+```bash
+git clone -b dvc_files https://github.com/prasadchatrathi-code/Bag_counting_.git dvc_datasets
+cd dvc_datasets
+```
+
+This gives you the small `.dvc` pointer files (no dataset content yet).
+
+#### Step 3 — Log in to Hugging Face
+
+```bash
+hf auth login
+```
+
+Use a token from <https://huggingface.co/settings/tokens> (a Read token is enough
+for downloading). Verify:
+
+```bash
+hf auth whoami
+```
+
+#### Step 4 — Sync the bucket cache into the local DVC cache
+
+```bash
+mkdir -p .dvc/cache
+hf buckets sync \
+  hf://buckets/prasad-vision/bag_counting_dvc/dvc-store \
+  .dvc/cache
+```
+
+This downloads the content-addressed DVC objects (images/labels/manifests) into
+`.dvc/cache/files/md5/...`, matching the layout DVC expects. It is safe to re-run:
+already-synced files are skipped.
+
+Expected size: ~5.15 GB for all three datasets.
+
+#### Step 5 — Check out the datasets into the workspace
+
+```bash
+dvc checkout
+```
+
+This materializes the tracked dataset folders from `.dvc/cache`:
+
+- `detection/v1/bag_data_set_v2/`
+- `detection/live_v1_/bag_live_v1/`
+- `seg/BAG_DS_SEG_SHOULDER_V1/`
+
+#### Step 6 — Verify
+
+```bash
+dvc status
+dvc list . --dvc-only
+find detection/v1/bag_data_set_v2 -maxdepth 2 -type d | sort | head
+```
+
+Expected:
+
+```
+Data and pipelines are up to date.
+```
+
+#### Notes
+
+- The bucket is private, so `hf auth login` must be an account with access.
+- `hf buckets sync` copies the whole `dvc-store` cache. To save space, you can sync
+  first and then checkout only one dataset (checkout still needs the objects that
+  dataset references to be present in the cache).
+- If you later want full DVC remote integration (`dvc pull` / `dvc push` / `dvc status --cloud`),
+  add the S3 credentials and `~/.aws/config` as described in section 2.2.
 
 ---
 
