@@ -597,6 +597,24 @@ export AWS_REQUEST_CHECKSUM_CALCULATION=when_required
 export AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
 ```
 
+### `dvc push` ends with "N files failed to upload"
+
+Usually a transient network/DNS drop. The local cache still has the objects, so simply
+re-run the push — DVC uploads only the missing objects and skips the rest:
+
+```bash
+dvc push          # retries just the failed objects
+dvc status --cloud
+```
+
+Example resolution: a 5.15 GB push failed on 2 objects and finished with exit 1;
+`dvc push` again reported `2 files pushed` and then `dvc status --cloud` said
+`Cache and remote 'hf-bucket' are in sync.`
+
+> `hf buckets info` may briefly report a file count one less than the local cache.
+> The authoritative check is `dvc status --cloud`, or a direct S3-side count.
+> In this repo a direct object-by-object comparison showed 13,122 local = 13,122 remote.
+
 ### `ModuleNotFoundError: No module named 's3fs'`
 
 Install S3 support for DVC:
