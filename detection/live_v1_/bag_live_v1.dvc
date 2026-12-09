@@ -1,0 +1,6 @@
+outs:
+- md5: d490d6dc4ca16395fee5ad789575e870.dir
+  size: 1994545967
+  nfiles: 6977
+  hash: md5
+  path: bag_live_v1

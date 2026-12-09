@@ -1,0 +1,6 @@
+outs:
+- md5: 67532f7d1fb5a8ed163556e3d703a181.dir
+  size: 1399187973
+  nfiles: 3305
+  hash: md5
+  path: bag_data_set_v2
