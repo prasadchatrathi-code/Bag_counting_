@@ -224,6 +224,84 @@ dvc pull [<target>]                   # download cache objects + checkout files
 dvc status                            # confirm workspace matches pointers
 ```
 
+### 2.7 Download on another machine WITHOUT the original local machine
+
+**Yes, this works.** The original machine and its `.dvc/cache` are not needed.
+The HF bucket is the authoritative copy; `dvc pull` downloads directly from it.
+
+**What the target machine needs:**
+
+1. The **git repo / `.dvc` pointer files** (they are tiny — the data is not in git).
+2. The **S3 credentials** for the bucket.
+3. The `~/.aws/config` profile shown in section 2.2.
+4. DVC with S3 support: `uv tool install "dvc[s3]"`.
+
+It does **not** need the original workspace files or the original `.dvc/cache`.
+
+#### If the git repo is published
+
+```bash
+git clone <your-git-repo-url> dvc_datasets
+cd dvc_datasets
+# add ~/.aws/config profile + local S3 credentials (section 2.2)
+dvc pull
+```
+
+#### If there is no git remote yet
+
+Copy only the small repo metadata to the other machine (USB, `scp`, `rsync`),
+**excluding the big folders**:
+
+```bash
+# on the original machine — copy everything EXCEPT the data and cache
+rsync -av \
+  --exclude '.dvc/cache' \
+  --exclude 'detection/' \
+  --exclude 'seg/' \
+  /home/prasad-ganesh-bhakre/bhanu/projects/Bag_counting/bag-counting/dataset/dvc_datasets/ \
+  user@other-machine:/path/to/dvc_datasets/
+```
+
+Then on the other machine:
+
+```bash
+cd /path/to/dvc_datasets
+# add ~/.aws/config profile + local S3 credentials (section 2.2)
+dvc pull
+```
+
+Alternatively, export only git-tracked files (pointers, config, docs — no data):
+
+```bash
+# on the original machine
+git archive --format=tar.gz -o /tmp/dvc_pointers.tar.gz HEAD
+
+# on the other machine
+mkdir dvc_datasets && tar -xzf dvc_pointers.tar.gz -C dvc_datasets
+cd dvc_datasets
+git init && git add -A && git commit -m "pointers"
+# add ~/.aws/config profile + local S3 credentials
+dvc pull
+```
+
+#### Disk space on the target machine
+
+`dvc pull` first downloads objects into `.dvc/cache`, then copies them into the
+workspace. With the default `copy` cache mode, plan for roughly **2× the dataset
+size** free (e.g. ~11 GB for all three datasets combined). You can pull one
+dataset at a time to reduce this:
+
+```bash
+dvc pull detection/v1/bag_data_set_v2.dvc
+```
+
+#### Sharing with someone else (read-only)
+
+Generate a **Read** token at <https://huggingface.co/settings/tokens>, open its
+dropdown → **Generate S3 credentials**, and give that person the read-only
+`HFAK...` key + secret. Do **not** share your Write credentials. They then follow
+the same steps (`git clone` + `~/.aws/config` + `dvc pull`).
+
 ---
 
 ## 3. How to see the data on the Hugging Face page
