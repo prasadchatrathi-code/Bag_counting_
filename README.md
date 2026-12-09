@@ -75,18 +75,17 @@ git checkout <commit> -- seg/BAG_DS_SEG_SHOULDER_V1.dvc
 dvc checkout
 ```
 
-## Google Drive remote setup (one time)
+## Google Drive remote
 
-A Google Drive folder is used as the remote. You need the folder ID from its URL:
-`https://drive.google.com/drive/folders/<FOLDER_ID>`.
+The remote is already configured as the default:
 
-```bash
-cd /home/prasad-ganesh-bhakre/bhanu/projects/Bag_counting/bag-counting/dataset/dvc_datasets
-dvc remote add -d gdrive gdrive://<FOLDER_ID>
-git commit -am "Configure Google Drive remote"
+```
+gdrive://1OJ5gLHsnjipS-ZRP98yREgkoaz-3o-pa
 ```
 
-Authentication, choose one:
+`gdrive_acknowledge_abuse` is enabled because the uploaded files are large datasets.
+
+Authentication is still required before the first `dvc push`. Choose one:
 
 - OAuth (opens a browser on first `dvc push`):
 
