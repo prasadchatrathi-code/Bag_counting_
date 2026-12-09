@@ -238,16 +238,21 @@ The HF bucket is the authoritative copy; `dvc pull` downloads directly from it.
 
 It does **not** need the original workspace files or the original `.dvc/cache`.
 
-#### If the git repo is published
+#### Clone from the published git repo (recommended)
+
+The pointers are published on GitHub:
+
+- Repository: `https://github.com/prasadchatrathi-code/Bag_counting_`
+- Branch: `dvc_files`
 
 ```bash
-git clone <your-git-repo-url> dvc_datasets
+git clone -b dvc_files https://github.com/prasadchatrathi-code/Bag_counting_.git dvc_datasets
 cd dvc_datasets
 # add ~/.aws/config profile + local S3 credentials (section 2.2)
 dvc pull
 ```
 
-#### If there is no git remote yet
+#### If you cannot clone (copy the small metadata instead)
 
 Copy only the small repo metadata to the other machine (USB, `scp`, `rsync`),
 **excluding the big folders**:
@@ -513,17 +518,28 @@ dvc list . --dvc-only
 dvc list . <dataset-path> -R --size
 ```
 
-### 4.6 Git (so other machines can retrieve pointers)
+### 4.6 Git remote (published pointer repository)
 
-This repo currently has **no git remote**. Add one to share the `.dvc` pointers:
+The `.dvc` pointers are published on GitHub:
+
+- Repository: `https://github.com/prasadchatrathi-code/Bag_counting_`
+- Branch: `dvc_files`
 
 ```bash
-git remote add origin <git-repo-url>
-git push -u origin master
+# in the DVC repo
+git remote -v                    # origin -> ...Bag_counting_.git
+git push origin dvc_files        # publish pointer updates
 ```
 
-Use GitHub, GitLab, DagsHub, or a Hugging Face *dataset/model repo* for the pointers.
-The actual data stays in the HF **Storage Bucket**, not in the git repo.
+On another machine:
+
+```bash
+git clone -b dvc_files https://github.com/prasadchatrathi-code/Bag_counting_.git dvc_datasets
+```
+
+The actual data stays in the HF **Storage Bucket**, not in the git repo. The GitHub
+branch contains only pointers/config/docs (a few KB), so it is safe to keep public;
+the private HF bucket still requires credentials.
 
 ---
 
